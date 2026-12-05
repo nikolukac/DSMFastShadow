@@ -426,13 +426,16 @@ int main(int argc, char** argv)
     // The mosaic goes to the GPU once; each target's result is written on a thread while the next one is computed.
     gpu.join();
     Scene* scene = nullptr;
-    std::thread writer;
+    std::thread writer, release;
     for (size_t k = 0; k < targets.size(); ++k) {
         const size_t i = targets[k];
         if (several)
             printf("Target %s (%u x %u) at (%d, %d)\n", paths[i].filename().string().c_str(), tiles[i].w, tiles[i].h, ox[i], oy[i]);
         const auto c0 = std::chrono::steady_clock::now();
-        if (!scene) scene = scene_upload(dsm, gw, gh);
+        if (!scene) {
+            scene = scene_upload(dsm, gw, gh);
+            release = std::thread([d = std::move(dsm)]() mutable { std::vector<float>().swap(d); }); // freed meanwhile
+        }
         Raster r = tiles[i]; // the target's grid and georeferencing
         std::vector<float> bands;
         r.z = sunlit_fraction(*scene, ox[i], oy[i], (int)r.w, (int)r.h, (float)cell, sun, hourly ? &bands : nullptr);
@@ -443,10 +446,10 @@ int main(int argc, char** argv)
             else write_tiff(output(k), r);
         });
     }
-    scene_free(scene);
-    std::thread teardown(gpu_done); // CUDA shuts down (about 0.02-0.05 s) while the last output is written
+    std::thread teardown([scene] { scene_free(scene); gpu_done(); }); // CUDA shuts down while the last output is written
     writer.join();
     printf("Wrote %s\n", output(targets.size() - 1).string().c_str());
     teardown.join();
+    release.join();
     return 0;
 }

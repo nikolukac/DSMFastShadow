@@ -1,6 +1,7 @@
 // FastShadowGPU: annual sunlit fraction of a DSM tile, computed on the GPU with
 // the other tiles in the folder as shadow-casting context.
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -8,10 +9,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <tiffio.h>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 
@@ -129,8 +132,9 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
         const std::vector<uint16_t> extras(bands - 1, EXTRASAMPLE_UNSPECIFIED); // bands 2.. are data, not colour
         TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, (uint16_t)extras.size(), extras.data());
     }
+    constexpr uint32_t kRows = 16; // rows per strip
     TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
-    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 16);
+    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, kRows);
     TIFFSetField(tif, kPixelScale, (uint16_t)r.scale.size(), r.scale.data());
     TIFFSetField(tif, kTiepoint, (uint16_t)r.tie.size(), r.tie.data());
     if (!r.geoKeys.empty()) TIFFSetField(tif, kGeoKeys, (uint16_t)r.geoKeys.size(), r.geoKeys.data());
@@ -143,10 +147,37 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
         TIFFSetField(tif, kGdalMeta, (meta + "</GDALMetadata>").c_str());
     }
 
-    for (uint16_t b = 0; b < bands; ++b) {
-        const float* band = b == 0 ? r.z.data() : extra.data() + (b - 1) * plane;
-        for (uint32_t y = 0; y < r.h; ++y)
-            if (TIFFWriteScanline(tif, (void*)&band[(size_t)y * r.w], y, b) < 0) die("Write error in " + name);
+    // The strips (band after band) are DEFLATE-compressed in parallel with zlib, at libtiff's default level, and
+    // written in order; in batches, to bound the memory of many hourly bands.
+    const uint32_t per_band = (r.h + kRows - 1) / kRows;
+    const size_t n_strips = (size_t)bands * per_band;
+    const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    const size_t batch = (size_t)threads * 8;
+    std::vector<std::vector<unsigned char>> packed(std::min(batch, n_strips));
+    for (size_t first = 0; first < n_strips; first += batch) {
+        const size_t count = std::min(batch, n_strips - first);
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        auto work = [&]() {
+            for (size_t i; (i = next++) < count;) {
+                const size_t s = first + i;
+                const uint16_t b = (uint16_t)(s / per_band);
+                const uint32_t y = (uint32_t)(s % per_band) * kRows, rows = std::min(kRows, r.h - y);
+                const float* src = (b == 0 ? r.z.data() : extra.data() + (b - 1) * plane) + (size_t)y * r.w;
+                const uLong raw = (uLong)rows * r.w * sizeof(float);
+                uLongf len = compressBound(raw);
+                packed[i].resize(len);
+                if (compress2(packed[i].data(), &len, (const Bytef*)src, raw, Z_DEFAULT_COMPRESSION) != Z_OK) failed = true;
+                packed[i].resize(len);
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned k = 0; k < std::min<size_t>(threads, count); ++k) pool.emplace_back(work);
+        for (std::thread& t : pool) t.join();
+        if (failed) die("Compression error in " + name);
+        for (size_t i = 0; i < count; ++i)
+            if (TIFFWriteRawStrip(tif, (tstrip_t)(first + i), packed[i].data(), (tmsize_t)packed[i].size()) < 0)
+                die("Write error in " + name);
     }
     TIFFClose(tif);
 }

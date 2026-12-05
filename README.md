@@ -28,10 +28,10 @@ daytime hours collapse into 264 sectors in 47 azimuths.
 
 ## Build
 
-You need an NVIDIA GPU with the CUDA Toolkit, CMake 3.24 or newer, a C++17 compiler
-and libtiff.
+You need an NVIDIA GPU with the CUDA Toolkit, CMake 3.24 or newer, a C++17 compiler,
+libtiff and zlib.
 
-Windows (Visual Studio 2022, libtiff from [vcpkg](https://vcpkg.io) via `vcpkg.json`):
+Windows (Visual Studio 2022, libtiff and zlib from [vcpkg](https://vcpkg.io) via `vcpkg.json`):
 
 ```bash
 cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg root>/scripts/buildsystems/vcpkg.cmake
@@ -41,7 +41,7 @@ cmake --build build --config Release
 Linux:
 
 ```bash
-sudo apt install libtiff-dev
+sudo apt install libtiff-dev zlib1g-dev
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```

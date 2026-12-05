@@ -1,16 +1,17 @@
 # FastShadowGPU
 
-GPU-accelerated annual shadowing over high-resolution digital surface models (DSMs).
-For one target tile, FastShadowGPU computes the fraction of daytime hours in a year
-in which each pixel gets direct sun, with the neighbouring tiles as shadow casters.
+GPU-accelerated shadowing over high-resolution digital surface models (DSMs).
+For one target tile, FastShadowGPU computes the fraction of daytime hours in which each
+pixel gets direct sun, with the neighbouring tiles as shadow casters: over a whole year
+by default, or over chosen days and hours, optionally with one band per hour.
 
 ![Example input and output](example/preview.png)
 
 ## How it works
 
 1. All GeoTIFF tiles in a folder are mosaicked into one height grid.
-2. Hourly sun positions for one year are computed for the given longitude and latitude
-   with the PSA algorithm (Blanco-Muriel et al., *Solar Energy* 70(5), 2001).
+2. Hourly sun positions (one year, or the chosen days and hours) are computed for the given
+   longitude and latitude with the PSA algorithm (Blanco-Muriel et al., *Solar Energy* 70(5), 2001).
 3. Daytime hours (sun at least 1° above the horizon) are binned into 5° × 5° sky sectors.
 4. For every sector the sun visits, each pixel of the target tile traces one ray towards
    the sector centre through the whole mosaic. If the surface blocks the ray, the pixel
@@ -49,6 +50,7 @@ The code is built for the GPU in the build machine. For another GPU, add for exa
 
 ```
 FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]
+              [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]
 ```
 
 | Argument | Meaning |
@@ -57,9 +59,18 @@ FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]
 | `target_tile` | File name of the tile to compute |
 | `lon`, `lat` | Longitude and latitude of the site in degrees, for the sun path |
 | `output.tif` | Output file, by default `<target>_sunlit.tif` in the current folder |
+| `--start-day`, `--end-day` | First and last day of the year, 1–365 (default 1 and 365) |
+| `--start-hour`, `--end-hour` | First and last hour of each of these days, 0–23 (default 0 and 23) |
+| `--timezone` | UTC offset of these hours, e.g. `1` for CET (default `0`, UTC) |
+| `--hourly` | Also write one band per hour of the window |
 
-The output is a float32 GeoTIFF on the grid and in the CRS of the target tile.
-A value of 1 means direct sun in every daytime hour and 0 means shade all year.
+The output is a float32 GeoTIFF on the grid and in the CRS of the target tile. Band 1 is
+the fraction of the window's daytime hours (sun at least 1° above the horizon) in direct
+sun: 1 means direct sun in every daytime hour, 0 shade in all of them. With `--hourly`,
+bands 2, 3, ... hold the hours of the window in order (day by day, hour by hour), named
+`day D hour HH`: 1 for direct sun, 0 for shade or the sun below 1°. Each hour uses the ray
+of its sky sector, so band 1 is the mean of the hourly bands over the daytime hours. The
+hourly bands are stored only on request: for a whole year they would be 8,760 bands.
 
 ## Example
 
@@ -82,6 +93,51 @@ Shadowing: 0.29 s
 Wrote nDMP_549_157_sunlit.tif
 ```
 
+The summer solstice from 4:00 to 21:00 CET, with one band per hour:
+
+```bash
+build/Release/FastShadowGPU example/tiles nDMP_549_157.tif 15.6459 46.5547 solstice.tif \
+    --start-day 172 --end-day 172 --start-hour 4 --end-hour 21 --timezone 1 --hourly
+```
+
+```
+9 tiles, mosaic 6000 x 6000 px, pixel 0.5 m; target nDMP_549_157.tif (2000 x 2000) at (2000, 2000)
+Window: days 172-172, hours 04-21 (UTC+1), 18 hours, one band per hour
+GPU: NVIDIA GeForce RTX 4090
+Traced 15 sky sectors (15 daytime hours)
+Shadowing: 0.21 s
+Wrote solstice.tif
+```
+
+`solstice.tif` has 19 bands: the sunlit fraction of the 15 daytime hours (0.63 on average
+over the tile) and the 18 hours from 4:00 to 21:00.
+
+## Python
+
+`python/fastshadowgpu.py` runs the executable and returns the result as NumPy arrays.
+It needs `numpy` and `rasterio`, and finds the executable in `build/`, in the
+`FASTSHADOWGPU_EXE` environment variable or in its `exe` argument.
+
+```python
+import sys
+sys.path.append("python")
+import fastshadowgpu
+
+r = fastshadowgpu.sunlit("example/tiles", "nDMP_549_157.tif", 15.6459, 46.5547,
+                         start_day=172, end_day=172, start_hour=4, end_hour=21,
+                         timezone=1, hourly=True)
+print(r.sunlit.shape, r.sunlit.mean())  # (2000, 2000) 0.63
+print(r.hourly.shape)                   # (18, 2000, 2000): 1 direct sun, 0 shade or night
+print(r.hours[8])                       # (172, 12): the band of 12:00
+noon = r.hourly[r.hours.index((172, 12))]
+
+year = fastshadowgpu.sunlit("example/tiles", "nDMP_549_157.tif", 15.6459, 46.5547)
+print(year.sunlit.mean())               # 0.51, the whole year (no hourly bands)
+```
+
+The result also carries `transform` and `crs` (rasterio) for writing or plotting; pass
+`output="file.tif"` to keep the GeoTIFF as well.
+
 ## Limitations
 
 - Shadows cast from outside the mosaic are missing. Give the target enough neighbours
@@ -89,7 +145,10 @@ Wrote nDMP_549_157_sunlit.tif
 - Every GeoTIFF in the folder is loaded, so keep only the target and its neighbours there.
 - All hours in a sky sector share the shadow test of the sector centre.
 - A ray starts two pixels away from its pixel, to avoid self-shadowing on the pixel's own surface.
-- Sun positions are for 2026 in UTC. Over a whole year the time zone does not change the result.
+- Sun positions are for 2026, at the full hours of `--timezone` (UTC by default). Over a
+  whole year the time zone does not change the result; for a window of hours it does.
+- Days and hours form one window per day (e.g. 8:00–16:00 of every day in June); a window
+  across midnight needs two runs.
 
 ## Citation
 

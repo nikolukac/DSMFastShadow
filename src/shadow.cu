@@ -91,9 +91,10 @@ __device__ bool svo_step(const Svo& s, int gw, int gh, float zmax, int& ix, int&
 }
 
 // One thread per target pixel: cast a ray towards direction d over the DSM (cells along x and y, heights in metres,
-// SVO-based traversal) and add `hours` if it is blocked.
+// SVO-based traversal) and add `hours` if it is blocked; with `blocked`, also mark the pixel there.
 __global__ void trace(const float* __restrict__ dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                      float3 d, float cell, float zmax, float hours, float* __restrict__ shaded, Svo svo)
+                      float3 d, float cell, float zmax, float hours, float* __restrict__ shaded, Svo svo,
+                      unsigned char* __restrict__ blocked)
 {
     const int lx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ly = blockIdx.y * blockDim.y + threadIdx.y;
@@ -120,6 +121,7 @@ __global__ void trace(const float* __restrict__ dsm, int gw, int gh, int x0, int
         if ((unsigned)ix >= (unsigned)gw || (unsigned)iy >= (unsigned)gh || z > zmax) return;
         if (dsm[(size_t)iy * gw + ix] - z > kHitEps) {
             shaded[ly * tw + lx] += hours;
+            if (blocked) blocked[ly * tw + lx] = 1;
             return;
         }
     }
@@ -127,19 +129,24 @@ __global__ void trace(const float* __restrict__ dsm, int gw, int gh, int x0, int
 
 // dsm: gw x gh heights (m), row-major, north up. Target window: (x0, y0, tw, th).
 // sun: hourly (azimuth from north clockwise, altitude) in degrees.
-// Returns, per target pixel, the fraction of daytime hours in direct sun.
+// Returns, per target pixel, the fraction of daytime hours in direct sun. With `hourly`, also one band per entry of
+// `sun` (tw * th each, band after band): 1 in direct sun, 0 in shade or with the sun below kMinAltitudeDeg; each hour
+// uses the ray of its sky sector, so the fraction is the mean of the hourly bands over the daytime hours.
 std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                                   float cell, const std::vector<std::pair<float, float>>& sun)
+                                   float cell, const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly)
 {
     // Bin the daytime hours into sky sectors; each sector is traced once, from its centre.
     const int nAz = (int)(360.0f / kSectorDeg), nAlt = (int)(90.0f / kSectorDeg);
     std::vector<float> hours(nAz * nAlt, 0.0f);
+    std::vector<int> sector_of(sun.size(), -1); // the sector of each daytime hour
     float daytime = 0.0f;
-    for (const auto& [az, alt] : sun) {
+    for (size_t k = 0; k < sun.size(); ++k) {
+        const auto& [az, alt] = sun[k];
         if (alt < kMinAltitudeDeg) continue;
         int i = (int)(az / kSectorDeg) % nAz, j = std::min((int)(alt / kSectorDeg), nAlt - 1);
         hours[i * nAlt + j] += 1.0f;
         daytime += 1.0f;
+        sector_of[k] = i * nAlt + j;
     }
 
     float zmax = dsm[0];
@@ -162,6 +169,12 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     CUDA_CHECK(cudaMemcpy(tops_d, tops.data(), tops.size() * sizeof(float), cudaMemcpyHostToDevice));
     svo.tops = tops_d;
 
+    // with `hourly`: which target pixels each traced sector blocks
+    unsigned char* blocked_d = nullptr;
+    std::vector<int> slot(nAz * nAlt, -1);
+    std::vector<std::vector<unsigned char>> blocked;
+    if (hourly) CUDA_CHECK(cudaMalloc(&blocked_d, nTarget));
+
     const dim3 block(16, 16), grid((tw + 15) / 16, (th + 15) / 16);
     const float rad = 3.14159265f / 180.0f;
     int sectors = 0;
@@ -170,8 +183,14 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
             if (hours[i * nAlt + j] == 0.0f) continue;
             const float az = (i + 0.5f) * kSectorDeg * rad, alt = (j + 0.5f) * kSectorDeg * rad;
             const float3 d = make_float3(cosf(alt) * sinf(az), -cosf(alt) * cosf(az), sinf(alt)); // x east, y south
-            trace<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, hours[i * nAlt + j], shaded_d, svo);
+            if (hourly) CUDA_CHECK(cudaMemset(blocked_d, 0, nTarget));
+            trace<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, hours[i * nAlt + j], shaded_d, svo, blocked_d);
             CUDA_CHECK(cudaGetLastError());
+            if (hourly) {
+                slot[i * nAlt + j] = (int)blocked.size();
+                blocked.emplace_back(nTarget);
+                CUDA_CHECK(cudaMemcpy(blocked.back().data(), blocked_d, nTarget, cudaMemcpyDeviceToHost));
+            }
             ++sectors;
         }
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -182,6 +201,17 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     CUDA_CHECK(cudaFree(dsm_d));
     CUDA_CHECK(cudaFree(shaded_d));
     CUDA_CHECK(cudaFree(tops_d));
+    if (blocked_d) CUDA_CHECK(cudaFree(blocked_d));
     for (float& v : lit) v = daytime > 0.0f ? 1.0f - v / daytime : 0.0f;
+
+    if (hourly) {
+        hourly->assign(sun.size() * nTarget, 0.0f);
+        for (size_t k = 0; k < sun.size(); ++k) {
+            if (sector_of[k] < 0) continue; // night
+            const std::vector<unsigned char>& b = blocked[slot[sector_of[k]]];
+            float* band = hourly->data() + k * nTarget;
+            for (size_t p = 0; p < nTarget; ++p) band[p] = b[p] ? 0.0f : 1.0f;
+        }
+    }
     return lit;
 }

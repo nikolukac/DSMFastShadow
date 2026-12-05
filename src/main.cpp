@@ -16,7 +16,8 @@
 namespace fs = std::filesystem;
 
 std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                                   float cell, const std::vector<std::pair<float, float>>& sun); // shadow.cu
+                                   float cell, const std::vector<std::pair<float, float>>& sun,
+                                   std::vector<float>* hourly); // shadow.cu
 
 [[noreturn]] static void die(const std::string& msg)
 {
@@ -26,8 +27,8 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
 
 // ---------------------------------------------------------------- GeoTIFF I/O
 
-// GeoTIFF tags, which libtiff does not know by itself.
-enum : uint32_t { kPixelScale = 33550, kTiepoint = 33922, kGeoKeys = 34735, kGeoDoubles = 34736, kGeoAscii = 34737 };
+// GeoTIFF tags, which libtiff does not know by itself, and GDAL's metadata tag (band names).
+enum : uint32_t { kPixelScale = 33550, kTiepoint = 33922, kGeoKeys = 34735, kGeoDoubles = 34736, kGeoAscii = 34737, kGdalMeta = 42112 };
 
 static TIFFExtendProc g_parentExtender = nullptr;
 
@@ -39,6 +40,7 @@ static void geotiff_tags(TIFF* tif)
         { kGeoKeys,    -1, -1, TIFF_SHORT,  FIELD_CUSTOM, 1, 1, (char*)"GeoKeyDirectoryTag" },
         { kGeoDoubles, -1, -1, TIFF_DOUBLE, FIELD_CUSTOM, 1, 1, (char*)"GeoDoubleParamsTag" },
         { kGeoAscii,   -1, -1, TIFF_ASCII,  FIELD_CUSTOM, 1, 0, (char*)"GeoAsciiParamsTag" },
+        { kGdalMeta,   -1, -1, TIFF_ASCII,  FIELD_CUSTOM, 1, 0, (char*)"GDALMetadata" },
     };
     TIFFMergeFieldInfo(tif, info, sizeof(info) / sizeof(info[0]));
     if (g_parentExtender) g_parentExtender(tif);
@@ -104,19 +106,29 @@ static Raster read_tiff(const fs::path& path)
     return r;
 }
 
-static void write_tiff(const fs::path& path, const Raster& r)
+// Writes r.z as band 1 and, if given, `extra` (one w * h band after another) as bands 2, 3, ...; `names` (one per
+// band) go into GDAL's band descriptions.
+static void write_tiff(const fs::path& path, const Raster& r, const std::vector<float>& extra = {},
+                       const std::vector<std::string>& names = {})
 {
     const std::string name = path.string();
-    TIFF* tif = TIFFOpen(name.c_str(), "w");
+    const size_t plane = (size_t)r.w * r.h;
+    const bool big = (plane + extra.size()) * sizeof(float) > (size_t)3 << 30; // BigTIFF above 3 GiB of bands
+    TIFF* tif = TIFFOpen(name.c_str(), big ? "w8" : "w");
     if (!tif) die("Cannot create " + name);
+    const uint16_t bands = (uint16_t)(1 + extra.size() / plane);
 
     TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, r.w);
     TIFFSetField(tif, TIFFTAG_IMAGELENGTH, r.h);
-    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
+    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, bands);
     TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 32);
     TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
     TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
-    TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(tif, TIFFTAG_PLANARCONFIG, bands > 1 ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
+    if (bands > 1) {
+        const std::vector<uint16_t> extras(bands - 1, EXTRASAMPLE_UNSPECIFIED); // bands 2.. are data, not colour
+        TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, (uint16_t)extras.size(), extras.data());
+    }
     TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
     TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 16);
     TIFFSetField(tif, kPixelScale, (uint16_t)r.scale.size(), r.scale.data());
@@ -124,26 +136,34 @@ static void write_tiff(const fs::path& path, const Raster& r)
     if (!r.geoKeys.empty()) TIFFSetField(tif, kGeoKeys, (uint16_t)r.geoKeys.size(), r.geoKeys.data());
     if (!r.geoDoubles.empty()) TIFFSetField(tif, kGeoDoubles, (uint16_t)r.geoDoubles.size(), r.geoDoubles.data());
     if (!r.geoAscii.empty()) TIFFSetField(tif, kGeoAscii, r.geoAscii.c_str());
+    if (!names.empty()) {
+        std::string meta = "<GDALMetadata>\n";
+        for (size_t b = 0; b < names.size(); ++b)
+            meta += "  <Item name=\"DESCRIPTION\" sample=\"" + std::to_string(b) + "\" role=\"description\">" + names[b] + "</Item>\n";
+        TIFFSetField(tif, kGdalMeta, (meta + "</GDALMetadata>").c_str());
+    }
 
-    for (uint32_t y = 0; y < r.h; ++y)
-        if (TIFFWriteScanline(tif, (void*)&r.z[(size_t)y * r.w], y) < 0) die("Write error in " + name);
+    for (uint16_t b = 0; b < bands; ++b) {
+        const float* band = b == 0 ? r.z.data() : extra.data() + (b - 1) * plane;
+        for (uint32_t y = 0; y < r.h; ++y)
+            if (TIFFWriteScanline(tif, (void*)&band[(size_t)y * r.w], y, b) < 0) die("Write error in " + name);
+    }
     TIFFClose(tif);
 }
 
 // --------------------------------------------------------------- Sun position
 
-// Hourly sun (azimuth from north clockwise, altitude) in degrees over one year in UTC,
-// with the PSA algorithm (Blanco-Muriel et al., Solar Energy 70(5), 431-441, 2001).
-static std::vector<std::pair<float, float>> sun_positions(double lon, double lat, int year)
+// Sun (azimuth from north clockwise, altitude) in degrees at the given times of `year` (hours since 1 January 00:00
+// UTC), with the PSA algorithm (Blanco-Muriel et al., Solar Energy 70(5), 431-441, 2001).
+static std::vector<std::pair<float, float>> sun_positions(double lon, double lat, int year, const std::vector<double>& hours)
 {
     const double pi = 3.14159265358979323846, rad = pi / 180.0;
     const long a = (1 - 14) / 12; // Julian day number of 1 January
     const long jdn = (1461 * (year + 4800 + a)) / 4 + (367 * (1 - 2 - 12 * a)) / 12 - (3 * ((year + 4900 + a) / 100)) / 4 + 1 - 32075;
-    const int days = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 ? 366 : 365;
     const double phi = lat * rad;
 
     std::vector<std::pair<float, float>> sun;
-    for (int h = 0; h < days * 24; ++h) {
+    for (const double h : hours) {
         const double n = jdn - 0.5 + h / 24.0 - 2451545.0; // days since J2000.0
         const double omega = 2.1429 - 0.0010394594 * n;
         const double L = 4.8950630 + 0.017202791698 * n;
@@ -153,7 +173,7 @@ static std::vector<std::pair<float, float>> sun_positions(double lon, double lat
         double ra = atan2(cos(eps) * sin(lambda), cos(lambda));
         if (ra < 0) ra += 2 * pi;
         const double dec = asin(sin(eps) * sin(lambda));
-        const double gmst = 6.6974243242 + 0.0657098283 * n + h % 24;
+        const double gmst = 6.6974243242 + 0.0657098283 * n + std::fmod(h, 24.0);
         const double ha = (gmst * 15 + lon) * rad - ra;
         double zen = acos(cos(phi) * cos(ha) * cos(dec) + sin(dec) * sin(phi));
         double az = atan2(-sin(ha), tan(dec) * cos(phi) - sin(phi) * cos(ha));
@@ -168,15 +188,50 @@ static std::vector<std::pair<float, float>> sun_positions(double lon, double lat
 
 int main(int argc, char** argv)
 {
-    if (argc < 5) {
-        printf("Usage: FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]\n");
+    // positional arguments, and the options of the time window (local days and hours, inclusive) and the hourly bands
+    std::vector<std::string> pos;
+    int day0 = 1, day1 = 365, hour0 = 0, hour1 = 23;
+    double tz = 0.0;
+    bool hourly = false;
+    for (int k = 1; k < argc; ++k) {
+        const std::string a = argv[k];
+        auto value = [&]() -> std::string { if (k + 1 >= argc) die("Missing value after " + a); return argv[++k]; };
+        if (a == "--start-day") day0 = std::stoi(value());
+        else if (a == "--end-day") day1 = std::stoi(value());
+        else if (a == "--start-hour") hour0 = std::stoi(value());
+        else if (a == "--end-hour") hour1 = std::stoi(value());
+        else if (a == "--timezone") tz = std::stod(value());
+        else if (a == "--hourly") hourly = true;
+        else if (a.rfind("--", 0) == 0) die("Unknown option " + a);
+        else pos.push_back(a);
+    }
+    if (pos.size() < 4 || pos.size() > 5) {
+        printf("Usage: FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]\n"
+               "         [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]\n"
+               "  Days of the year 1-365 and hours 0-23 (inclusive, local time of --timezone, default UTC); default the\n"
+               "  whole year. Band 1: the fraction of the window's daytime hours in direct sun. --hourly adds one band per\n"
+               "  hour of the window (1 direct sun, 0 shade or sun below 1 degree).\n");
         return 1;
     }
-    const fs::path dir = argv[1];
-    const fs::path target = fs::path(argv[2]).filename();
-    const float lon = std::stof(argv[3]), lat = std::stof(argv[4]);
-    const fs::path out = argc > 5 ? fs::path(argv[5]) : fs::path(target.stem().string() + "_sunlit.tif");
+    if (day0 < 1 || day1 > 365 || day0 > day1) die("Days must satisfy 1 <= start-day <= end-day <= 365");
+    if (hour0 < 0 || hour1 > 23 || hour0 > hour1) die("Hours must satisfy 0 <= start-hour <= end-hour <= 23");
+    const fs::path dir = pos[0];
+    const fs::path target = fs::path(pos[1]).filename();
+    const float lon = std::stof(pos[2]), lat = std::stof(pos[3]);
+    const fs::path out = pos.size() > 4 ? fs::path(pos[4]) : fs::path(target.stem().string() + "_sunlit.tif");
     g_parentExtender = TIFFSetTagExtender(geotiff_tags);
+
+    // the hours of the window as hours since 1 January 00:00 UTC (2026 has 8760), with their names
+    constexpr int kYear = 2026, kHoursInYear = 365 * 24;
+    std::vector<double> hours;
+    std::vector<std::string> names;
+    for (int d = day0; d <= day1; ++d)
+        for (int h = hour0; h <= hour1; ++h) {
+            hours.push_back(std::fmod((d - 1) * 24.0 + h - tz + kHoursInYear, (double)kHoursInYear));
+            char s[48];
+            snprintf(s, sizeof(s), "day %d hour %02d", d, h);
+            names.push_back(s);
+        }
 
     // Every GeoTIFF in the folder is part of the shadow-casting context.
     if (!fs::is_directory(dir)) die("Not a folder: " + dir.string());
@@ -221,12 +276,24 @@ int main(int argc, char** argv)
     printf("%zu tiles, mosaic %d x %d px, pixel %g m; target %s (%u x %u) at (%d, %d)\n",
            tiles.size(), gw, gh, cell, target.string().c_str(), t.w, t.h, tx, ty);
 
+    if (day0 != 1 || day1 != 365 || hour0 != 0 || hour1 != 23 || tz != 0.0 || hourly)
+        printf("Window: days %d-%d, hours %02d-%02d (UTC%+g), %zu hours%s\n", day0, day1, hour0, hour1, tz, hours.size(),
+               hourly ? ", one band per hour" : "");
+    if (hourly && hours.size() * (size_t)t.w * t.h * sizeof(float) > (size_t)1 << 30)
+        printf("Warning: the hourly bands take %.1f GB before compression\n", hours.size() * (double)t.w * t.h * sizeof(float) / 1e9);
+
+    std::vector<float> bands;
     const auto t0 = std::chrono::steady_clock::now();
-    t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun_positions(lon, lat, 2026));
+    t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun_positions(lon, lat, kYear, hours),
+                          hourly ? &bands : nullptr);
     const auto t1 = std::chrono::steady_clock::now();
     printf("Shadowing: %.2f s\n", std::chrono::duration<double>(t1 - t0).count());
 
-    write_tiff(out, t);
+    if (hourly) {
+        names.insert(names.begin(), "sunlit fraction");
+        write_tiff(out, t, bands, names);
+    }
+    else write_tiff(out, t);
     printf("Wrote %s\n", out.string().c_str());
     return 0;
 }

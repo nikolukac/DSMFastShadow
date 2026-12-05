@@ -44,14 +44,16 @@ def find_exe(exe=None):
 
 
 def sunlit(tiles_dir, target, lon, lat, start_day=1, end_day=365, start_hour=0, end_hour=23, timezone=0.0,
-           hourly=False, output=None, exe=None) -> Result:
+           hourly=False, checkerboard=False, output=None, exe=None) -> Result:
     """Runs FastShadowGPU on `target` (a file name in `tiles_dir`, whose other GeoTIFFs cast shadows too).
 
     Days of the year 1-365 and hours 0-23 are inclusive and in local time (`timezone`: UTC offset in hours).
+    `checkerboard`: every other pixel takes its four neighbours' result where they agree (faster, approximate).
     `output`: the GeoTIFF to keep (path); without it the result is read from a temporary file and not kept."""
     args = [str(find_exe(exe)), str(tiles_dir), str(target), str(lon), str(lat)]
     opts = ["--start-day", str(start_day), "--end-day", str(end_day), "--start-hour", str(start_hour),
-            "--end-hour", str(end_hour), "--timezone", str(timezone)] + (["--hourly"] if hourly else [])
+            "--end-hour", str(end_hour), "--timezone", str(timezone)] + (["--hourly"] if hourly else []) \
+        + (["--checkerboard"] if checkerboard else [])
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(output) if output else Path(tmp) / "sunlit.tif"
         p = subprocess.run(args + [str(out)] + opts, capture_output=True, text=True)

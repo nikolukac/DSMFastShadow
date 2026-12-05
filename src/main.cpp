@@ -20,7 +20,7 @@ namespace fs = std::filesystem;
 
 std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
                                    float cell, const std::vector<std::pair<float, float>>& sun,
-                                   std::vector<float>* hourly); // shadow.cu
+                                   std::vector<float>* hourly, bool checkerboard); // shadow.cu
 
 [[noreturn]] static void die(const std::string& msg)
 {
@@ -223,7 +223,7 @@ int main(int argc, char** argv)
     std::vector<std::string> pos;
     int day0 = 1, day1 = 365, hour0 = 0, hour1 = 23;
     double tz = 0.0;
-    bool hourly = false;
+    bool hourly = false, checkerboard = false;
     for (int k = 1; k < argc; ++k) {
         const std::string a = argv[k];
         auto value = [&]() -> std::string { if (k + 1 >= argc) die("Missing value after " + a); return argv[++k]; };
@@ -233,15 +233,18 @@ int main(int argc, char** argv)
         else if (a == "--end-hour") hour1 = std::stoi(value());
         else if (a == "--timezone") tz = std::stod(value());
         else if (a == "--hourly") hourly = true;
+        else if (a == "--checkerboard") checkerboard = true;
         else if (a.rfind("--", 0) == 0) die("Unknown option " + a);
         else pos.push_back(a);
     }
     if (pos.size() < 4 || pos.size() > 5) {
         printf("Usage: FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]\n"
                "         [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]\n"
+               "         [--checkerboard]\n"
                "  Days of the year 1-365 and hours 0-23 (inclusive, local time of --timezone, default UTC); default the\n"
                "  whole year. Band 1: the fraction of the window's daytime hours in direct sun. --hourly adds one band per\n"
-               "  hour of the window (1 direct sun, 0 shade or sun below 1 degree).\n");
+               "  hour of the window (1 direct sun, 0 shade or sun below 1 degree). --checkerboard: every other pixel\n"
+               "  takes its four neighbours' result when they agree (a little faster, approximate).\n");
         return 1;
     }
     if (day0 < 1 || day1 > 365 || day0 > day1) die("Days must satisfy 1 <= start-day <= end-day <= 365");
@@ -313,10 +316,12 @@ int main(int argc, char** argv)
     if (hourly && hours.size() * (size_t)t.w * t.h * sizeof(float) > (size_t)1 << 30)
         printf("Warning: the hourly bands take %.1f GB before compression\n", hours.size() * (double)t.w * t.h * sizeof(float) / 1e9);
 
+    if (checkerboard) printf("Checkerboard: every other pixel takes its neighbours' result where they agree\n");
+
     std::vector<float> bands;
     const auto t0 = std::chrono::steady_clock::now();
     t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun_positions(lon, lat, kYear, hours),
-                          hourly ? &bands : nullptr);
+                          hourly ? &bands : nullptr, checkerboard);
     const auto t1 = std::chrono::steady_clock::now();
     printf("Shadowing: %.2f s\n", std::chrono::duration<double>(t1 - t0).count());
 

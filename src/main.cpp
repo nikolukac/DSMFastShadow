@@ -19,6 +19,10 @@
 
 #include "fastshadow.h"
 
+#ifndef FSG_VERSION
+#define FSG_VERSION "unknown" // set by CMake from project(VERSION)
+#endif
+
 namespace fs = std::filesystem;
 
 [[noreturn]] static void die(const std::string& msg)
@@ -234,13 +238,16 @@ int main(int argc, char** argv)
         else if (a == "--end-hour") hour1 = std::stoi(value());
         else if (a == "--timezone") tz = std::stod(value());
         else if (a == "--hourly") hourly = true;
+        else if (a == "--version") { printf("FastShadowGPU %s\n", FSG_VERSION); return 0; }
         else if (a.rfind("--", 0) == 0) die("Unknown option " + a);
         else pos.push_back(a);
     }
     if (pos.size() < 4 || pos.size() > 5) {
-        printf("Usage: FastShadowGPU <tiles_dir> <target_tile>[,<target_tile>...] <lon> <lat> [output]\n"
+        printf("FastShadowGPU %s\n"
+               "Usage: FastShadowGPU <tiles_dir> <target_tile>[,<target_tile>...] <lon> <lat> [output]\n"
                "         [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]\n"
-               "  One target: `output` is the output file (default <target>_sunlit.tif). Several targets (comma-separated,\n"
+               "       FastShadowGPU --version\n", FSG_VERSION);
+        printf("  One target: `output` is the output file (default <target>_sunlit.tif). Several targets (comma-separated,\n"
                "  or \"*\" for every tile in the folder) are computed in one run on the same mosaic: `output` is then a\n"
                "  folder (default the current one) for the <target>_sunlit.tif files. Files named *_sunlit.tif in\n"
                "  tiles_dir are not read as tiles.\n"

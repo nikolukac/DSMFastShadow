@@ -31,6 +31,8 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+__version__ = "1.1"
+
 _REPO = Path(__file__).resolve().parent.parent
 
 

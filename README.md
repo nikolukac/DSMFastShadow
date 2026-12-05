@@ -17,9 +17,10 @@ in which each pixel gets direct sun, with the neighbouring tiles as shadow caste
    is shaded for all hours of that sector.
 5. The output is `1 - shaded hours / daytime hours`.
 
-Each sector is one CUDA kernel launch with one thread per target pixel, which marches
-over the height grid cell by cell (2D DDA). In the example, 4,337 daytime hours
-collapse into 264 sectors.
+Each sector is one CUDA kernel launch with one thread per target pixel. The rays are cast
+through a sparse voxel octree (SVO) of the height grid: each octree node stores the highest
+surface in its footprint, so a ray jumps over every node it passes above and tests cells one
+by one only near surfaces. In the example, 4,337 daytime hours collapse into 264 sectors.
 
 ## Build
 
@@ -77,7 +78,7 @@ build/Release/FastShadowGPU example/tiles nDMP_549_157.tif 15.6459 46.5547
 9 tiles, mosaic 6000 x 6000 px, pixel 0.5 m; target nDMP_549_157.tif (2000 x 2000) at (2000, 2000)
 GPU: NVIDIA GeForce RTX 4090
 Traced 264 sky sectors (4337 daytime hours)
-Shadowing: 0.47 s
+Shadowing: 0.29 s
 Wrote nDMP_549_157_sunlit.tif
 ```
 

@@ -1,11 +1,27 @@
 # FastShadowGPU
 
-GPU-accelerated shadowing over high-resolution digital surface models (DSMs).
-For a target tile (or several), FastShadowGPU computes the fraction of daytime hours in which
-each pixel gets direct sun, with the neighbouring tiles as shadow casters: over a whole year
-by default, or over chosen days and hours, optionally with one band per hour.
+[![Version](https://img.shields.io/badge/version-1.1-blue)](https://github.com/nikolukac/DSMFastShadow/releases/tag/v1.1)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-lightgrey)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-12-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus)
+[![Python](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)](python/fastshadowgpu.py)
 
-![Example input and output](example/preview.png)
+[![DOI Remote Sensing 2026](https://img.shields.io/badge/DOI-10.3390%2Frs18173044-blue)](https://doi.org/10.3390/rs18173044)
+[![DOI ICRERA 2025](https://img.shields.io/badge/DOI-10.1109%2FICRERA66237.2025.11284254-blue)](https://doi.org/10.1109/ICRERA66237.2025.11284254)
+
+**Version 1.1**
+
+GPU-accelerated shadowing over high-resolution digital surface models (DSMs), with rays cast
+through a sparse voxel octree (SVO) of the heights. For a target tile (or several),
+FastShadowGPU computes the fraction of daytime hours in which each pixel gets direct sun, with
+the neighbouring tiles as shadow casters: over a whole year by default, or over chosen days and
+hours, optionally with one band per hour.
+
+![Example input and output](example/preview.avif)
+
+*The example's target tile at full resolution (2000 × 2000 pixels of 0.5 m):
+heights above ground and the annual sunlit fraction, with the eight neighbouring tiles as shadow
+casters.*
 
 ## How it works
 
@@ -37,9 +53,12 @@ libtiff and zlib.
 Windows (Visual Studio 2022, libtiff and zlib from [vcpkg](https://vcpkg.io) via `vcpkg.json`):
 
 ```bash
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg root>/scripts/buildsystems/vcpkg.cmake
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=<vcpkg root>/scripts/buildsystems/vcpkg.cmake
 cmake --build build --config Release
 ```
+
+(`CMAKE_BUILD_TYPE` matters with single-configuration generators such as Ninja, where
+`--config` is ignored.)
 
 Linux:
 
@@ -49,8 +68,10 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-The code is built for the GPU in the build machine. For another GPU, add for example
-`-DCMAKE_CUDA_ARCHITECTURES=86`. Tested on Windows 11 with CUDA 12.6 and Visual Studio 2022.
+The build makes the program `FastShadowGPU` and the library `fastshadow` (`fastshadow.dll`,
+`libfastshadow.so` on Linux) for the Python module. The code is built for the GPU in the build
+machine. For another GPU, add for example `-DCMAKE_CUDA_ARCHITECTURES=86`. Tested on Windows 11
+with CUDA 12.6 and Visual Studio 2022.
 
 ## Usage
 
@@ -69,6 +90,7 @@ FastShadowGPU <tiles_dir> <target_tile>[,<target_tile>...] <lon> <lat> [output]
 | `--start-hour`, `--end-hour` | First and last hour of each of these days, 0–23 (default 0 and 23) |
 | `--timezone` | UTC offset of these hours, e.g. `1` for CET (default `0`, UTC) |
 | `--hourly` | Also write one band per hour of the window |
+| `--version` | Print the version and exit |
 
 The output is a float32 GeoTIFF on the grid and in the CRS of the target tile, DEFLATE-compressed
 at zlib's fastest level (files 3-12 % larger than at the default level). Band 1 is
@@ -136,9 +158,36 @@ over the tile) and the 18 hours from 4:00 to 21:00.
 
 ## Python
 
-`python/fastshadowgpu.py` runs the executable and returns the result as NumPy arrays.
-It needs `numpy` and `rasterio`, and finds the executable in `build/`, in the
-`FASTSHADOWGPU_EXE` environment variable or in its `exe` argument.
+`python/fastshadowgpu.py` works in two ways:
+
+- `sunlit()` from GeoTIFF tiles, by running the program; it keeps the georeferencing.
+- `Scene` from a NumPy height grid, in the same process through the library; it is about eight
+  times faster per call and needs no files, so it suits many windows or time spans of one area.
+
+### Build for Python
+
+The build above already makes both the program and the library. To build only what Python needs:
+
+```bash
+pip install numpy rasterio                                # rasterio only for sunlit() on GeoTIFFs
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=<vcpkg root>/scripts/buildsystems/vcpkg.cmake
+cmake --build build --config Release --target FastShadowGPU fastshadow
+```
+
+On Linux leave out the toolchain file. The library alone (for `Scene` only) needs only CUDA, not
+libtiff or zlib. Without them CMake builds just the library; with them, build it alone with:
+
+```bash
+cmake --build build --config Release --target fastshadow
+```
+
+The module finds the program in `build/Release/` (Windows) or `build/` (Linux), else in the
+`FASTSHADOWGPU_EXE` environment variable or its `exe` argument, and the library
+(`fastshadow.dll`, `libfastshadow.so`) likewise, or in `FASTSHADOWGPU_LIB` or its `lib`
+argument. The library runs with only the C++ runtime. Run Python from the
+repository folder, or add `python/` to `sys.path` or `PYTHONPATH`.
+
+### Run
 
 ```python
 import sys
@@ -164,6 +213,23 @@ The result also carries `transform` and `crs` (rasterio) for writing or plotting
 `output="file.tif"` to keep the GeoTIFF as well (with several targets, `output` is a folder).
 A list of file names (also a list of one), a comma-separated string, or `"*"`, gives a list of
 results from one run, each with its tile's file name in `name`.
+
+From a height grid in memory, `Scene` uploads it to the GPU once and computes any window and time
+span of it, with no files and no new process:
+
+```python
+import numpy as np
+dsm = np.load("mosaic.npy")                      # heights in metres, north up, here 6000 x 6000 of 0.5 m
+with fastshadowgpu.Scene(dsm, cell=0.5) as scene:
+    centre = scene.sunlit(15.6459, 46.5547, window=(2000, 2000, 2000, 2000))   # x0, y0, width, height
+    june = scene.sunlit(15.6459, 46.5547, window=(2000, 2000, 2000, 2000),
+                        start_day=152, end_day=181, start_hour=8, end_hour=16, timezone=1)
+print(centre.sunlit.mean())                      # 0.51 for the example's mosaic
+```
+
+The results are the same as the program's. A call on the example's centre tile takes about
+0.03 s once the scene is uploaded, against about 0.2 s for running the program. Shadows come only
+from the grid, so include the neighbours of the window.
 
 ## Limitations
 
@@ -198,14 +264,13 @@ If you use FastShadowGPU, please cite:
   doi     = {10.3390/rs18173044}
 }
 
-@article{lukac2024diffuse,
-  author  = {Luka{\v{c}}, Niko and Mongus, Domen and {\v{Z}}alik, Borut and {\v{S}}tumberger, Gorazd and Bizjak, Marko},
-  title   = {Novel {GPU}-accelerated high-resolution solar potential estimation in urban areas by using a modified diffuse irradiance model},
-  journal = {Applied Energy},
-  volume  = {353},
-  pages   = {122129},
-  year    = {2024},
-  doi     = {10.1016/j.apenergy.2023.122129}
+@inproceedings{lukac2025svo,
+  author    = {Luka{\v{c}}, Niko and Mongus, Domen and {\v{S}}tumberger, Gorazd and Bizjak, Marko},
+  title     = {{GPU}-accelerated Sparse Voxel Octree for Irradiance Simulation using Remote Sensing Data},
+  booktitle = {International Conference on Renewable Energy Research and Applications (ICRERA)},
+  publisher = {IEEE},
+  year      = {2025},
+  doi       = {10.1109/ICRERA66237.2025.11284254}
 }
 
 @article{lukac2013rating,

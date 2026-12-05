@@ -83,6 +83,12 @@ void gpu_init()
     CUDA_CHECK(cudaFree(0));
 }
 
+// Shuts CUDA down; at the process exit this takes longer, and on a thread it overlaps the writing of the output.
+void gpu_done()
+{
+    CUDA_CHECK(cudaDeviceReset());
+}
+
 // Moves a ray from cell (ix, iy) to the next cell it has to test, entered at t: one cell on, then (after kSvoRun free
 // cells) over every octree node whose surfaces all stay below the ray, going up a level after each jump and down one
 // when a node is not free. tx, ty: t at the cell's next x and y face. Returns false once the ray is above every surface.

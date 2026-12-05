@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -22,6 +23,7 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
                                    float cell, const std::vector<std::pair<float, float>>& sun,
                                    std::vector<float>* hourly);                    // shadow.cu
 void gpu_init();                                                                  // shadow.cu
+void gpu_done();                                                                  // shadow.cu
 
 [[noreturn]] static void die(const std::string& msg)
 {
@@ -171,36 +173,44 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
         TIFFSetField(tif, kGdalMeta, (meta + "</GDALMetadata>").c_str());
     }
 
-    // The strips (band after band) are DEFLATE-compressed in parallel with zlib, at libtiff's default level, and
-    // written in order; in batches, to bound the memory of many hourly bands.
+    // The strips (band after band) are DEFLATE-compressed in parallel with zlib, one stream per thread, at level 1 (the
+    // fastest; files about 10 % larger than at libtiff's default level 6), and written in order; in batches, to bound
+    // the memory of many hourly bands.
     const uint32_t per_band = (r.h + kRows - 1) / kRows;
     const size_t n_strips = (size_t)bands * per_band;
     const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
-    const size_t batch = (size_t)threads * 8;
-    std::vector<std::vector<unsigned char>> packed(std::min(batch, n_strips));
+    const size_t batch = std::min(n_strips, (size_t)threads * 8);
+    const uLong bound = compressBound((uLong)kRows * r.w * sizeof(float)); // room for one compressed strip
+    std::unique_ptr<unsigned char[]> packed(new unsigned char[batch * bound]);
+    std::vector<uLong> len(batch);
     for (size_t first = 0; first < n_strips; first += batch) {
         const size_t count = std::min(batch, n_strips - first);
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
         auto work = [&]() {
+            z_stream z{};
+            if (deflateInit(&z, Z_BEST_SPEED) != Z_OK) { failed = true; return; }
             for (size_t i; (i = next++) < count;) {
                 const size_t s = first + i;
                 const uint16_t b = (uint16_t)(s / per_band);
                 const uint32_t y = (uint32_t)(s % per_band) * kRows, rows = std::min(kRows, r.h - y);
                 const float* src = (b == 0 ? r.z.data() : extra.data() + (b - 1) * plane) + (size_t)y * r.w;
-                const uLong raw = (uLong)rows * r.w * sizeof(float);
-                uLongf len = compressBound(raw);
-                packed[i].resize(len);
-                if (compress2(packed[i].data(), &len, (const Bytef*)src, raw, Z_DEFAULT_COMPRESSION) != Z_OK) failed = true;
-                packed[i].resize(len);
+                deflateReset(&z);
+                z.next_in = (Bytef*)src;
+                z.avail_in = (uInt)(rows * r.w * sizeof(float));
+                z.next_out = packed.get() + i * bound;
+                z.avail_out = (uInt)bound;
+                if (deflate(&z, Z_FINISH) != Z_STREAM_END) failed = true;
+                len[i] = z.total_out;
             }
+            deflateEnd(&z);
         };
         std::vector<std::thread> pool;
         for (unsigned k = 0; k < std::min<size_t>(threads, count); ++k) pool.emplace_back(work);
         for (std::thread& t : pool) t.join();
         if (failed) die("Compression error in " + name);
         for (size_t i = 0; i < count; ++i)
-            if (TIFFWriteRawStrip(tif, (tstrip_t)(first + i), packed[i].data(), (tmsize_t)packed[i].size()) < 0)
+            if (TIFFWriteRawStrip(tif, (tstrip_t)(first + i), packed.get() + i * bound, (tmsize_t)len[i]) < 0)
                 die("Write error in " + name);
     }
     TIFFClose(tif);
@@ -284,10 +294,12 @@ int main(int argc, char** argv)
     for (int d = day0; d <= day1; ++d)
         for (int h = hour0; h <= hour1; ++h) {
             hours.push_back(std::fmod((d - 1) * 24.0 + h - tz + kHoursInYear, (double)kHoursInYear));
+            if (!hourly) continue;
             char s[48];
             snprintf(s, sizeof(s), "day %d hour %02d", d, h);
             names.push_back(s);
         }
+    const std::vector<std::pair<float, float>> sun = sun_positions(lon, lat, kYear, hours); // while CUDA starts
 
     // Every GeoTIFF in the folder is part of the shadow-casting context.
     if (!fs::is_directory(dir)) die("Not a folder: " + dir.string());
@@ -363,10 +375,10 @@ int main(int argc, char** argv)
     std::vector<float> bands;
     gpu.join();
     const auto t0 = std::chrono::steady_clock::now();
-    t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun_positions(lon, lat, kYear, hours),
-                          hourly ? &bands : nullptr);
+    t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun, hourly ? &bands : nullptr);
     const auto t1 = std::chrono::steady_clock::now();
     printf("Shadowing: %.2f s\n", std::chrono::duration<double>(t1 - t0).count());
+    std::thread teardown(gpu_done); // CUDA shuts down (about 0.02-0.05 s) while the output is written
 
     if (hourly) {
         names.insert(names.begin(), "sunlit fraction");
@@ -374,5 +386,6 @@ int main(int argc, char** argv)
     }
     else write_tiff(out, t);
     printf("Wrote %s\n", out.string().c_str());
+    teardown.join();
     return 0;
 }

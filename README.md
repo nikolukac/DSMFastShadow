@@ -70,7 +70,8 @@ FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]
 | `--timezone` | UTC offset of these hours, e.g. `1` for CET (default `0`, UTC) |
 | `--hourly` | Also write one band per hour of the window |
 
-The output is a float32 GeoTIFF on the grid and in the CRS of the target tile. Band 1 is
+The output is a float32 GeoTIFF on the grid and in the CRS of the target tile, DEFLATE-compressed
+at zlib's fastest level (files about 10 % larger than at the default level). Band 1 is
 the fraction of the window's daytime hours (sun at least 1° above the horizon) in direct
 sun: 1 means direct sun in every daytime hour, 0 shade in all of them. With `--hourly`,
 bands 2, 3, ... hold the hours of the window in order (day by day, hour by hour), named

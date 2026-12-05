@@ -194,14 +194,49 @@ __global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, i
     shaded[p] += sh;
 }
 
-// dsm: gw x gh heights (m), row-major, north up. Target window: (x0, y0, tw, th).
-// sun: hourly (azimuth from north clockwise, altitude) in degrees.
+// The mosaic on the GPU with its octree, uploaded once for all target tiles.
+struct Scene {
+    int gw = 0, gh = 0;
+    float* dsm_d = nullptr;
+    float* tops_d = nullptr;
+    Svo svo;
+    float zmax = 0.0f; // the highest surface
+};
+
+// dsm: gw x gh heights (m), row-major, north up.
+Scene* scene_upload(const std::vector<float>& dsm, int gw, int gh)
+{
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    printf("GPU: %s\n", prop.name);
+    const size_t nGrid = (size_t)gw * gh;
+    if (nGrid >> 32) { fprintf(stderr, "The mosaic has more than 2^32 cells\n"); exit(1); } // the kernel's indices
+    Scene* s = new Scene;
+    s->gw = gw; s->gh = gh;
+    CUDA_CHECK(cudaMalloc(&s->dsm_d, nGrid * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(s->dsm_d, dsm.data(), nGrid * sizeof(float), cudaMemcpyHostToDevice));
+    s->zmax = svo_build(s->dsm_d, gw, gh, s->svo, s->tops_d);
+    return s;
+}
+
+void scene_free(Scene* s)
+{
+    CUDA_CHECK(cudaFree(s->dsm_d));
+    CUDA_CHECK(cudaFree(s->tops_d));
+    delete s;
+}
+
+// Target window (x0, y0, tw, th) of the scene. sun: hourly (azimuth from north clockwise, altitude) in degrees.
 // Returns, per target pixel, the fraction of daytime hours in direct sun. With `hourly`, also one band per entry of
 // `sun` (tw * th each, band after band): 1 in direct sun, 0 in shade or with the sun below kMinAltitudeDeg; each hour
 // uses the ray of its sky sector, so the fraction is the mean of the hourly bands over the daytime hours.
-std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                                   float cell, const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly)
+std::vector<float> sunlit_fraction(const Scene& scene, int x0, int y0, int tw, int th, float cell,
+                                   const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly)
 {
+    const int gw = scene.gw, gh = scene.gh;
+    const float* dsm_d = scene.dsm_d;
+    const float zmax = scene.zmax;
+    const Svo& svo = scene.svo;
     // Bin the daytime hours into sky sectors; each sector's sun is at its centre. Each azimuth column of sectors is
     // traced once, by its horizon.
     const int nAz = (int)(360.0f / kSectorDeg), nAlt = (int)(90.0f / kSectorDeg);
@@ -217,19 +252,10 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
         sector_of[k] = i * nAlt + j;
     }
 
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    printf("GPU: %s\n", prop.name);
-
-    const size_t nGrid = (size_t)gw * gh, nTarget = (size_t)tw * th;
-    if (nGrid >> 32) { fprintf(stderr, "The mosaic has more than 2^32 cells\n"); exit(1); } // the kernel's indices
-    float *dsm_d, *shaded_d, *tops_d;
-    CUDA_CHECK(cudaMalloc(&dsm_d, nGrid * sizeof(float)));
+    const size_t nTarget = (size_t)tw * th;
+    float* shaded_d;
     CUDA_CHECK(cudaMalloc(&shaded_d, nTarget * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(dsm_d, dsm.data(), nGrid * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(shaded_d, 0, nTarget * sizeof(float)));
-    Svo svo;
-    const float zmax = svo_build(dsm_d, gw, gh, svo, tops_d); // the octree, and the highest surface
 
     // with `hourly`: which target pixels each sector blocks
     unsigned char* blocked_d = nullptr;
@@ -274,9 +300,7 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     printf("Traced %d azimuths for %d sky sectors (%g daytime hours)\n", columns, sectors, daytime);
 
     CUDA_CHECK(cudaMemcpy(lit.data(), shaded_d, nTarget * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaFree(dsm_d));
     CUDA_CHECK(cudaFree(shaded_d));
-    CUDA_CHECK(cudaFree(tops_d));
     if (blocked_d) CUDA_CHECK(cudaFree(blocked_d));
 
     if (hourly) {

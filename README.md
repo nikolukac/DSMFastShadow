@@ -55,16 +55,16 @@ The code is built for the GPU in the build machine. For another GPU, add for exa
 ## Usage
 
 ```
-FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]
+FastShadowGPU <tiles_dir> <target_tile>[,<target_tile>...] <lon> <lat> [output]
               [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]
 ```
 
 | Argument | Meaning |
 |---|---|
 | `tiles_dir` | Folder with the target tile and its neighbours: single-band float32 GeoTIFFs, north up, same square pixel size, heights in metres |
-| `target_tile` | File name of the tile to compute |
+| `target_tile` | File name of the tile to compute; several, comma-separated, or `"*"` for every tile in the folder |
 | `lon`, `lat` | Longitude and latitude of the site in degrees, for the sun path |
-| `output.tif` | Output file, by default `<target>_sunlit.tif` in the current folder |
+| `output` | Output file, by default `<target>_sunlit.tif` in the current folder; with several targets, the folder for their `<target>_sunlit.tif` files |
 | `--start-day`, `--end-day` | First and last day of the year, 1–365 (default 1 and 365) |
 | `--start-hour`, `--end-hour` | First and last hour of each of these days, 0–23 (default 0 and 23) |
 | `--timezone` | UTC offset of these hours, e.g. `1` for CET (default `0`, UTC) |
@@ -78,6 +78,10 @@ bands 2, 3, ... hold the hours of the window in order (day by day, hour by hour)
 `day D hour HH`: 1 for direct sun, 0 for shade or the sun below 1°. Each hour uses the test
 of its sky sector, so band 1 is the mean of the hourly bands over the daytime hours. The
 hourly bands are stored only on request: for a whole year they would be 8,760 bands.
+
+Several targets are computed in one run on the same mosaic: the tiles are read, uploaded to
+the GPU and indexed once, and each result is written while the next target is computed. Each
+target gets exactly the result of a run of its own on the same folder.
 
 ## Example
 
@@ -101,7 +105,15 @@ Wrote nDMP_549_157_sunlit.tif
 ```
 
 "Shadowing" is the GPU part; the whole run, with reading the nine tiles, starting CUDA and
-writing the result, takes about 0.2 s on an RTX 4090.
+writing the result, takes about 0.17 s on an RTX 4090.
+
+All nine tiles in one run, into the folder `sunlit/`:
+
+```bash
+build/Release/FastShadowGPU example/tiles "*" 15.6459 46.5547 sunlit
+```
+
+This takes 0.35 s, against 1.7 s for nine separate runs: about 0.04 s per tile.
 
 The summer solstice from 4:00 to 21:00 CET, with one band per hour:
 
@@ -143,16 +155,22 @@ noon = r.hourly[r.hours.index((172, 12))]
 
 year = fastshadowgpu.sunlit("example/tiles", "nDMP_549_157.tif", 15.6459, 46.5547)
 print(year.sunlit.mean())               # 0.51, the whole year (no hourly bands)
+
+tiles = fastshadowgpu.sunlit("example/tiles", "*", 15.6459, 46.5547)
+print(len(tiles), tiles[4].sunlit.mean())  # 9 0.51: every tile in one run, as a list
 ```
 
 The result also carries `transform` and `crs` (rasterio) for writing or plotting; pass
-`output="file.tif"` to keep the GeoTIFF as well.
+`output="file.tif"` to keep the GeoTIFF as well (with several targets, `output` is a folder).
+A list of file names, or `"*"`, gives a list of results from one run.
 
 ## Limitations
 
 - Shadows cast from outside the mosaic are missing. Give the target enough neighbours
   for the lowest sun that matters: at 5° elevation, a 30 m building casts a 340 m shadow.
-- Every GeoTIFF in the folder is loaded, so keep only the target and its neighbours there.
+- Every GeoTIFF in the folder is loaded into one mosaic on the GPU, so keep only the targets
+  and their neighbours there; the mosaic must fit into the GPU's memory (about 5.3 bytes per
+  pixel) and stay below 2^32 pixels.
 - All hours in a sky sector share the shadow test of the sector centre.
 - A sector's sun counts surfaces from two pixels away along its direction (2 cos(altitude)
   pixels horizontally), to avoid self-shadowing on the pixel's own surface.

@@ -19,11 +19,14 @@
 
 namespace fs = std::filesystem;
 
-std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                                   float cell, const std::vector<std::pair<float, float>>& sun,
-                                   std::vector<float>* hourly);                    // shadow.cu
-void gpu_init();                                                                  // shadow.cu
-void gpu_done();                                                                  // shadow.cu
+// shadow.cu
+struct Scene; // the mosaic and its octree on the GPU
+Scene* scene_upload(const std::vector<float>& dsm, int gw, int gh);
+void scene_free(Scene* s);
+std::vector<float> sunlit_fraction(const Scene& scene, int x0, int y0, int tw, int th, float cell,
+                                   const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly);
+void gpu_init();
+void gpu_done();
 
 [[noreturn]] static void die(const std::string& msg)
 {
@@ -271,8 +274,11 @@ int main(int argc, char** argv)
         else pos.push_back(a);
     }
     if (pos.size() < 4 || pos.size() > 5) {
-        printf("Usage: FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]\n"
+        printf("Usage: FastShadowGPU <tiles_dir> <target_tile>[,<target_tile>...] <lon> <lat> [output]\n"
                "         [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]\n"
+               "  One target: `output` is the output file (default <target>_sunlit.tif). Several targets (comma-separated,\n"
+               "  or \"*\" for every tile in the folder) are computed in one run on the same mosaic: `output` is then a\n"
+               "  folder (default the current one) for the <target>_sunlit.tif files.\n"
                "  Days of the year 1-365 and hours 0-23 (inclusive, local time of --timezone, default UTC); default the\n"
                "  whole year. Band 1: the fraction of the window's daytime hours in direct sun. --hourly adds one band per\n"
                "  hour of the window (1 direct sun, 0 shade or sun below 1 degree).\n");
@@ -281,9 +287,7 @@ int main(int argc, char** argv)
     if (day0 < 1 || day1 > 365 || day0 > day1) die("Days must satisfy 1 <= start-day <= end-day <= 365");
     if (hour0 < 0 || hour1 > 23 || hour0 > hour1) die("Hours must satisfy 0 <= start-hour <= end-hour <= 23");
     const fs::path dir = pos[0];
-    const fs::path target = fs::path(pos[1]).filename();
     const float lon = std::stof(pos[2]), lat = std::stof(pos[3]);
-    const fs::path out = pos.size() > 4 ? fs::path(pos[4]) : fs::path(target.stem().string() + "_sunlit.tif");
     g_parentExtender = TIFFSetTagExtender(geotiff_tags);
     std::thread gpu(gpu_init); // CUDA starts (about 0.08 s) while the tiles are read
 
@@ -312,6 +316,26 @@ int main(int argc, char** argv)
     std::sort(paths.begin(), paths.end());
     if (paths.empty()) die("No GeoTIFFs in " + dir.string());
 
+    // the target tiles (indices into paths), and where their results go
+    std::vector<size_t> targets;
+    for (size_t a = 0, b; a <= pos[1].size(); a = b + 1) {
+        b = std::min(pos[1].find(',', a), pos[1].size());
+        const fs::path name = fs::path(pos[1].substr(a, b - a)).filename();
+        if (pos[1] == "*") {
+            for (size_t k = 0; k < paths.size(); ++k) targets.push_back(k);
+            break;
+        }
+        const auto it = std::find_if(paths.begin(), paths.end(), [&](const fs::path& p) { return p.filename() == name; });
+        if (it == paths.end()) die("Target tile " + name.string() + " is not in " + dir.string());
+        targets.push_back((size_t)(it - paths.begin()));
+    }
+    const bool several = targets.size() > 1;
+    auto output = [&](size_t k) { // the output file of target k
+        const fs::path name = paths[targets[k]].stem().string() + "_sunlit.tif";
+        return several ? (pos.size() > 4 ? fs::path(pos[4]) / name : name) : (pos.size() > 4 ? fs::path(pos[4]) : name);
+    };
+    if (several && pos.size() > 4) fs::create_directories(pos[4]);
+
     std::vector<Raster> tiles;
     for (const auto& p : paths) tiles.push_back(read_header(p));
 
@@ -329,14 +353,11 @@ int main(int argc, char** argv)
     const int gw = (int)std::lround((maxX - minX) / cell), gh = (int)std::lround((maxY - minY) / cell);
     std::vector<float> dsm((size_t)gw * gh, 0.0f);
 
-    int tgt = -1;
     std::vector<int> ox(tiles.size()), oy(tiles.size());
     for (size_t k = 0; k < tiles.size(); ++k) {
         ox[k] = (int)std::lround((tiles[k].tie[3] - minX) / cell);
         oy[k] = (int)std::lround((maxY - tiles[k].tie[4]) / cell);
-        if (paths[k].filename() == target) tgt = (int)k;
     }
-    if (tgt < 0) die("Target tile " + target.string() + " is not in " + dir.string());
 
     // Decode the tiles straight into the mosaic, in parallel: each tile's strips (or rows of tiles) in chunks.
     struct Chunk { size_t tile; uint32_t b0, b1; };
@@ -361,31 +382,43 @@ int main(int argc, char** argv)
     std::vector<std::thread> pool;
     for (unsigned k = 0; k < std::min<size_t>(threads, chunks.size()); ++k) pool.emplace_back(work);
     for (std::thread& th : pool) th.join();
-    const int tx = ox[tgt], ty = oy[tgt];
-    Raster& t = tiles[tgt];
-    printf("%zu tiles, mosaic %d x %d px, pixel %g m; target %s (%u x %u) at (%d, %d)\n",
-           tiles.size(), gw, gh, cell, target.string().c_str(), t.w, t.h, tx, ty);
+    const Raster& t0 = tiles[targets[0]];
+    if (several) printf("%zu tiles, mosaic %d x %d px, pixel %g m; %zu targets\n", tiles.size(), gw, gh, cell, targets.size());
+    else printf("%zu tiles, mosaic %d x %d px, pixel %g m; target %s (%u x %u) at (%d, %d)\n", tiles.size(), gw, gh, cell,
+                paths[targets[0]].filename().string().c_str(), t0.w, t0.h, ox[targets[0]], oy[targets[0]]);
 
     if (day0 != 1 || day1 != 365 || hour0 != 0 || hour1 != 23 || tz != 0.0 || hourly)
         printf("Window: days %d-%d, hours %02d-%02d (UTC%+g), %zu hours%s\n", day0, day1, hour0, hour1, tz, hours.size(),
                hourly ? ", one band per hour" : "");
-    if (hourly && hours.size() * (size_t)t.w * t.h * sizeof(float) > (size_t)1 << 30)
-        printf("Warning: the hourly bands take %.1f GB before compression\n", hours.size() * (double)t.w * t.h * sizeof(float) / 1e9);
+    if (hourly && hours.size() * (size_t)t0.w * t0.h * sizeof(float) > (size_t)1 << 30)
+        printf("Warning: the hourly bands take %.1f GB per target before compression\n",
+               hours.size() * (double)t0.w * t0.h * sizeof(float) / 1e9);
+    if (hourly) names.insert(names.begin(), "sunlit fraction");
 
-    std::vector<float> bands;
+    // The mosaic goes to the GPU once; each target's result is written on a thread while the next one is computed.
     gpu.join();
-    const auto t0 = std::chrono::steady_clock::now();
-    t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun, hourly ? &bands : nullptr);
-    const auto t1 = std::chrono::steady_clock::now();
-    printf("Shadowing: %.2f s\n", std::chrono::duration<double>(t1 - t0).count());
-    std::thread teardown(gpu_done); // CUDA shuts down (about 0.02-0.05 s) while the output is written
-
-    if (hourly) {
-        names.insert(names.begin(), "sunlit fraction");
-        write_tiff(out, t, bands, names);
+    Scene* scene = nullptr;
+    std::thread writer;
+    for (size_t k = 0; k < targets.size(); ++k) {
+        const size_t i = targets[k];
+        if (several)
+            printf("Target %s (%u x %u) at (%d, %d)\n", paths[i].filename().string().c_str(), tiles[i].w, tiles[i].h, ox[i], oy[i]);
+        const auto c0 = std::chrono::steady_clock::now();
+        if (!scene) scene = scene_upload(dsm, gw, gh);
+        Raster r = tiles[i]; // the target's grid and georeferencing
+        std::vector<float> bands;
+        r.z = sunlit_fraction(*scene, ox[i], oy[i], (int)r.w, (int)r.h, (float)cell, sun, hourly ? &bands : nullptr);
+        printf("Shadowing: %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count());
+        if (writer.joinable()) { writer.join(); printf("Wrote %s\n", output(k - 1).string().c_str()); }
+        writer = std::thread([&, k, r = std::move(r), bands = std::move(bands)]() {
+            if (hourly) write_tiff(output(k), r, bands, names);
+            else write_tiff(output(k), r);
+        });
     }
-    else write_tiff(out, t);
-    printf("Wrote %s\n", out.string().c_str());
+    scene_free(scene);
+    std::thread teardown(gpu_done); // CUDA shuts down (about 0.02-0.05 s) while the last output is written
+    writer.join();
+    printf("Wrote %s\n", output(targets.size() - 1).string().c_str());
     teardown.join();
     return 0;
 }

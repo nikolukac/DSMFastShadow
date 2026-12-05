@@ -108,8 +108,10 @@ __device__ bool svo_step(const Svo& s, int gw, int gh, float zmax, int& ix, int&
         const float ex = (sx > 0 ? x0 + S - ox : ox - x0) * dtx;
         const float ey = (sy > 0 ? y0 + S - oy : oy - y0) * dty;
         jumped = true;
-        if (ey <= ex) { t = ey; iy = sy > 0 ? y0 + S : y0 - 1; ix = min(max((int)floorf(ox + t * d.x), x0), x0 + S - 1); }
-        else          { t = ex; ix = sx > 0 ? x0 + S : x0 - 1; iy = min(max((int)floorf(oy + t * d.y), y0), y0 + S - 1); }
+        // (int) rounds toward zero, not down, which the clamp to x0, y0 >= 0 makes the same here
+        if (ey <= ex) { t = ey; iy = sy > 0 ? y0 + S : y0 - 1; ix = min(max((int)(ox + t * d.x), x0), x0 + S - 1); }
+        else          { t = ex; ix = sx > 0 ? x0 + S : x0 - 1; iy = min(max((int)(oy + t * d.y), y0), y0 + S - 1); }
+        if (oz + dz * t >= zmax) return false; // above every surface already
         if (L < s.top) ++L;
     }
     run = 0; // the next probe after kSvoRun more cells, also after jumps (the node below was just found not free)
@@ -119,13 +121,19 @@ __device__ bool svo_step(const Svo& s, int gw, int gh, float zmax, int& ix, int&
     return true;
 }
 
-// The sky sectors the sun visits in one azimuth column, by altitude (ascending).
+// The sky sectors the sun visits in one azimuth column, by altitude (ascending), and the first cells of its rays.
 constexpr int kMaxAlt = 18; // 90 / kSectorDeg
+constexpr int kFirst = 24;  // first cells from the table, before the first octree probe (fastest of 8-32)
 struct Column {
     int n = 0;
-    float tan_alt[kMaxAlt];     // tangent of the sector-centre altitude
+    float rise[kMaxAlt];        // the rise of the sector's sun line per cell, m (tan(altitude) * cell size)
     float start[kMaxAlt];       // where the sector's sun ray starts: two cells along it, 2 cos(altitude) cells out
     float hours[kMaxAlt];       // the sector's hours
+    // Every ray of the column starts at a pixel centre and goes the same way, so its first cells lie at the same
+    // offsets from its pixel at the same distances t: fx0, fy0 the offset of the start cell, fx, fy, ft the next cells.
+    int fx0 = 0, fy0 = 0;
+    signed char fx[kFirst], fy[kFirst];
+    float ft[kFirst];
 };
 
 // One horizontal ray along the column's azimuth (d: unit vector in x, y) finds, for pixel (x, y), which sectors of the
@@ -134,17 +142,30 @@ struct Column {
 // self-shadowing on the pixel's own surface): the cells nearer than the lowest sun's start are tested for each sector
 // that starts before them; beyond, the ray is the SVO traversal of the line of the lowest sector not yet blocked, which
 // moves up a sector at every surface above it (only the sectors' slopes matter, not the exact horizon, so the ray
-// jumps over more nodes), and it ends when the highest sector is blocked or the line is above all surfaces.
+// jumps over more nodes), and it ends when the highest sector is blocked or the line is above all surfaces. The first
+// kFirst cells come from the column's table, then the octree traversal goes on from the last of them.
 // Returns the shaded sectors (bit k: sector k of the column).
-__device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int gh, int x, int y, float3 d, float cell,
+__device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int gh, int x, int y, float3 d,
                                      float zmax, const Column& col, const Svo& svo)
 {
     const float ox = x + 0.5f, oy = y + 0.5f;            // the line starts at the pixel centre ...
     const float oz = dsm[(unsigned)y * gw + x] + kHitEps; // ... kHitEps above the surface (32-bit indices: < 2^32 cells)
     int kb = 0;                                           // sectors 0 .. kb - 1 are below a far surface
-    float line = col.tan_alt[0] * cell;                   // the slope of sector kb's line, metres per cell
+    float line = col.rise[0];                             // the rise of sector kb's line per cell
     const float near_end = col.start[0];                  // the lowest sun starts farthest out
     unsigned int mask = 0;                                // sectors shaded by a cell nearer than near_end
+    auto test = [&](float h, float t) -> bool {           // the cell at t; false once every sun of the column is blocked
+        if (t <= near_end) {                              // a near cell: only the suns that start before it see it
+            for (int k = 0; k < col.n; ++k)
+                if (t > col.start[k] && h - (oz + col.rise[k] * t) > 0.0f) mask |= 1u << k;
+        }
+        else if (h - (oz + line * t) > 0.0f) {            // the surface blocks sector kb: move up to the next free one
+            do ++kb; while (kb < col.n && h - (oz + col.rise[kb] * t) > 0.0f);
+            if (kb == col.n) return false;                // every sun of the column is blocked
+            line = col.rise[kb];
+        }
+        return true;
+    };
 
     const float s0 = col.start[col.n - 1];                // the highest sun starts nearest
     int ix = (int)floorf(ox + s0 * d.x), iy = (int)floorf(oy + s0 * d.y);
@@ -153,20 +174,26 @@ __device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int 
     float tx = (sx > 0 ? ix + 1.0f - ox : ox - ix) * dtx;
     float ty = (sy > 0 ? iy + 1.0f - oy : oy - iy) * dty;
 
-    for (int run = 0;;) {
+    int run = 0;
+    if (ix - x == col.fx0 && iy - y == col.fy0) {         // the start cell as in the table (else: a rounding tie)
+        for (int c = 0; c < kFirst; ++c) {
+            const int cx = x + col.fx[c], cy = y + col.fy[c];
+            const float t = col.ft[c];
+            if (oz + line * t >= zmax || (unsigned)cx >= (unsigned)gw || (unsigned)cy >= (unsigned)gh ||
+                !test(dsm[(unsigned)cy * gw + cx], t))
+                return mask | ((1u << kb) - 1u);
+        }
+        ix = x + col.fx[kFirst - 1];
+        iy = y + col.fy[kFirst - 1];
+        tx = (sx > 0 ? ix + 1.0f - ox : ox - ix) * dtx;
+        ty = (sy > 0 ? iy + 1.0f - oy : oy - iy) * dty;
+        run = kFirst;
+    }
+    for (;;) {
         float t; // cells from the pixel centre
         if (!svo_step(svo, gw, gh, zmax, ix, iy, t, tx, ty, sx, sy, dtx, dty, ox, oy, oz, d, line, run)) break;
         if ((unsigned)ix >= (unsigned)gw || (unsigned)iy >= (unsigned)gh) break;
-        const float h = dsm[(unsigned)iy * gw + ix];
-        if (t <= near_end) {                              // a near cell: only the suns that start before it see it
-            for (int k = 0; k < col.n; ++k)
-                if (t > col.start[k] && h - (oz + col.tan_alt[k] * cell * t) > 0.0f) mask |= 1u << k;
-        }
-        else if (h - (oz + line * t) > 0.0f) {            // the surface blocks sector kb: move up to the next free one
-            do ++kb; while (kb < col.n && h - (oz + col.tan_alt[kb] * cell * t) > 0.0f);
-            if (kb == col.n) break;                       // every sun of the column is blocked
-            line = col.tan_alt[kb] * cell;
-        }
+        if (!test(dsm[(unsigned)iy * gw + ix], t)) break;
     }
     return mask | ((1u << kb) - 1u);
 }
@@ -174,7 +201,7 @@ __device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int 
 // One thread per target pixel: its horizon mask for the column, and the shaded hours. With `blocked` (n * tw * th
 // bytes), the shaded sectors are also marked per pixel.
 __global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                        float3 d, float cell, float zmax, Column col, float* __restrict__ shaded, Svo svo,
+                        float3 d, float zmax, Column col, float* __restrict__ shaded, Svo svo,
                         unsigned char* __restrict__ blocked)
 {
     const int lx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -183,7 +210,7 @@ __global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, i
     const int x = x0 + lx, y = y0 + ly;
     const size_t p = (size_t)ly * tw + lx, n_target = (size_t)tw * th;
 
-    const unsigned int mask = horizon_mask(dsm, gw, gh, x, y, d, cell, zmax, col, svo); // bit k: sector k shaded
+    const unsigned int mask = horizon_mask(dsm, gw, gh, x, y, d, zmax, col, svo); // bit k: sector k shaded
     if (!mask) return;
     float sh = 0.0f;
     for (int k = 0; k < col.n; ++k)
@@ -192,6 +219,25 @@ __global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, i
             if (blocked) blocked[k * n_target + p] = 1;
         }
     shaded[p] += sh;
+}
+
+// The column's table of first cells: the steps of svo_step from a pixel centre, as offsets from the pixel. On the GPU
+// the same steps give the same t to the bit (pixel coordinates and the half cell are exact in float).
+static void first_cells(Column& col, float3 d)
+{
+    const float s0 = col.start[col.n - 1];
+    int fx = (int)floorf(0.5f + s0 * d.x), fy = (int)floorf(0.5f + s0 * d.y);
+    col.fx0 = fx;
+    col.fy0 = fy;
+    const int sx = d.x >= 0.0f ? 1 : -1, sy = d.y >= 0.0f ? 1 : -1;
+    const float dtx = 1.0f / fmaxf(fabsf(d.x), 1e-8f), dty = 1.0f / fmaxf(fabsf(d.y), 1e-8f);
+    float tx = (sx > 0 ? fx + 0.5f : 0.5f - fx) * dtx, ty = (sy > 0 ? fy + 0.5f : 0.5f - fy) * dty;
+    for (int c = 0; c < kFirst; ++c) {
+        if (tx < ty) { col.ft[c] = tx; fx += sx; tx = (sx > 0 ? fx + 0.5f : 0.5f - fx) * dtx; }
+        else         { col.ft[c] = ty; fy += sy; ty = (sy > 0 ? fy + 0.5f : 0.5f - fy) * dty; }
+        col.fx[c] = (signed char)fx;
+        col.fy[c] = (signed char)fy;
+    }
 }
 
 // The mosaic on the GPU with its octree, uploaded once for all target tiles.
@@ -277,15 +323,16 @@ std::vector<float> sunlit_fraction(const Scene& scene, int x0, int y0, int tw, i
         for (int j = 0; j < nAlt; ++j)
             if (hours[i * nAlt + j] > 0.0f) {
                 js[col.n] = j;
-                col.tan_alt[col.n] = tanf((j + 0.5f) * kSectorDeg * rad);
+                col.rise[col.n] = tanf((j + 0.5f) * kSectorDeg * rad) * cell;
                 col.start[col.n] = 2.0f * cosf((j + 0.5f) * kSectorDeg * rad);
                 col.hours[col.n++] = hours[i * nAlt + j];
             }
         if (col.n == 0) continue;
         const float az = (i + 0.5f) * kSectorDeg * rad;
         const float3 d = make_float3(sinf(az), -cosf(az), 0.0f); // x east, y south
+        first_cells(col, d);
         if (hourly) CUDA_CHECK(cudaMemset(blocked_d, 0, col.n * nTarget));
-        horizon<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, col, shaded_d, svo, blocked_d);
+        horizon<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, zmax, col, shaded_d, svo, blocked_d);
         CUDA_CHECK(cudaGetLastError());
         if (hourly)
             for (int k = 0; k < col.n; ++k) {

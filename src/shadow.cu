@@ -9,7 +9,11 @@
 
 #include <cuda_runtime.h>
 
-#define CUDA_CHECK(call)                                                          \
+#include "fastshadow.h"
+
+bool g_quiet = false;
+
+#define CUDA_CHECK(call)                                                        \
     do {                                                                          \
         cudaError_t e = (call);                                                   \
         if (e != cudaSuccess) {                                                   \
@@ -250,11 +254,11 @@ struct Scene {
 };
 
 // dsm: gw x gh heights (m), row-major, north up.
-Scene* scene_upload(const std::vector<float>& dsm, int gw, int gh)
+Scene* scene_upload(const float* dsm, int gw, int gh)
 {
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    printf("GPU: %s\n", prop.name);
+    if (!g_quiet) printf("GPU: %s\n", prop.name);
     const size_t nGrid = (size_t)gw * gh;
     if (nGrid >> 32 || gw > (1 << 30) || gh > (1 << 30)) { // the kernel's 32-bit indices, the octree's levels
         fprintf(stderr, "The mosaic is too large: more than 2^32 cells or a side above 2^30\n");
@@ -263,7 +267,7 @@ Scene* scene_upload(const std::vector<float>& dsm, int gw, int gh)
     Scene* s = new Scene;
     s->gw = gw; s->gh = gh;
     CUDA_CHECK(cudaMalloc(&s->dsm_d, nGrid * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(s->dsm_d, dsm.data(), nGrid * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(s->dsm_d, dsm, nGrid * sizeof(float), cudaMemcpyHostToDevice));
     s->zmax = svo_build(s->dsm_d, gw, gh, s->svo, s->tops_d);
     return s;
 }
@@ -273,6 +277,15 @@ void scene_free(Scene* s)
     CUDA_CHECK(cudaFree(s->dsm_d));
     CUDA_CHECK(cudaFree(s->tops_d));
     delete s;
+}
+
+int scene_width(const Scene* s) { return s->gw; }
+int scene_height(const Scene* s) { return s->gh; }
+
+bool gpu_fits(size_t bytes)
+{
+    size_t free = 0, total = 0;
+    return cudaMemGetInfo(&free, &total) == cudaSuccess && bytes <= free;
 }
 
 // Target window (x0, y0, tw, th) of the scene. sun: hourly (azimuth from north clockwise, altitude) in degrees.
@@ -347,7 +360,7 @@ std::vector<float> sunlit_fraction(const Scene& scene, int x0, int y0, int tw, i
     CUDA_CHECK(cudaGetLastError());
     std::vector<float> lit(nTarget); // allocated while the GPU works
     CUDA_CHECK(cudaDeviceSynchronize());
-    printf("Traced %d azimuths for %d sky sectors (%g daytime hours)\n", columns, sectors, daytime);
+    if (!g_quiet) printf("Traced %d azimuths for %d sky sectors (%g daytime hours)\n", columns, sectors, daytime);
 
     CUDA_CHECK(cudaMemcpy(lit.data(), shaded_d, nTarget * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaFree(shaded_d));

@@ -10,9 +10,22 @@ project(FastShadowGPU LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 
-find_package(TIFF REQUIRED)
-find_package(ZLIB REQUIRED)
+find_package(TIFF)
+find_package(ZLIB)
 find_package(Threads REQUIRED)
 
-add_executable(FastShadowGPU src/main.cpp src/shadow.cu)
-target_link_libraries(FastShadowGPU PRIVATE TIFF::TIFF ZLIB::ZLIB Threads::Threads)
+# The core (GPU part and sun positions), shared by the program and the library.
+add_library(fastshadow_core OBJECT src/shadow.cu src/sun.cpp)
+set_target_properties(fastshadow_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# The command-line program, with the GeoTIFF I/O (needs libtiff and zlib).
+if(TIFF_FOUND AND ZLIB_FOUND)
+  add_executable(FastShadowGPU src/main.cpp)
+  target_link_libraries(FastShadowGPU PRIVATE fastshadow_core TIFF::TIFF ZLIB::ZLIB Threads::Threads)
+else()
+  message(STATUS "libtiff or zlib not found: building only the library (fastshadow) for Python")
+endif()
+
+# The library for Python (ctypes): fastshadow.dll on Windows, libfastshadow.so on Linux.
+add_library(fastshadow SHARED src/capi.cpp)
+target_link_libraries(fastshadow PRIVATE fastshadow_core)

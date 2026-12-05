@@ -17,16 +17,9 @@
 #include <tiffio.h>
 #include <zlib.h>
 
-namespace fs = std::filesystem;
+#include "fastshadow.h"
 
-// shadow.cu
-struct Scene; // the mosaic and its octree on the GPU
-Scene* scene_upload(const std::vector<float>& dsm, int gw, int gh);
-void scene_free(Scene* s);
-std::vector<float> sunlit_fraction(const Scene& scene, int x0, int y0, int tw, int th, float cell,
-                                   const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly);
-void gpu_init();
-void gpu_done();
+namespace fs = std::filesystem;
 
 [[noreturn]] static void die(const std::string& msg)
 {
@@ -223,39 +216,6 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
     if (ec) die("Cannot rename " + part.string() + " to " + name);
 }
 
-// --------------------------------------------------------------- Sun position
-
-// Sun (azimuth from north clockwise, altitude) in degrees at the given times of `year` (hours since 1 January 00:00
-// UTC), with the PSA algorithm (Blanco-Muriel et al., Solar Energy 70(5), 431-441, 2001).
-static std::vector<std::pair<float, float>> sun_positions(double lon, double lat, int year, const std::vector<double>& hours)
-{
-    const double pi = 3.14159265358979323846, rad = pi / 180.0;
-    const long a = (1 - 14) / 12; // Julian day number of 1 January
-    const long jdn = (1461 * (year + 4800 + a)) / 4 + (367 * (1 - 2 - 12 * a)) / 12 - (3 * ((year + 4900 + a) / 100)) / 4 + 1 - 32075;
-    const double phi = lat * rad;
-
-    std::vector<std::pair<float, float>> sun;
-    for (const double h : hours) {
-        const double n = jdn - 0.5 + h / 24.0 - 2451545.0; // days since J2000.0
-        const double omega = 2.1429 - 0.0010394594 * n;
-        const double L = 4.8950630 + 0.017202791698 * n;
-        const double g = 6.2400600 + 0.0172019699 * n;
-        const double lambda = L + 0.03341607 * sin(g) + 0.00034894 * sin(2 * g) - 0.0001134 - 0.0000203 * sin(omega);
-        const double eps = 0.4090928 - 6.2140e-9 * n + 0.0000396 * cos(omega);
-        double ra = atan2(cos(eps) * sin(lambda), cos(lambda));
-        if (ra < 0) ra += 2 * pi;
-        const double dec = asin(sin(eps) * sin(lambda));
-        const double gmst = 6.6974243242 + 0.0657098283 * n + std::fmod(h, 24.0);
-        const double ha = (gmst * 15 + lon) * rad - ra;
-        double zen = acos(cos(phi) * cos(ha) * cos(dec) + sin(dec) * sin(phi));
-        double az = atan2(-sin(ha), tan(dec) * cos(phi) - sin(phi) * cos(ha));
-        if (az < 0) az += 2 * pi;
-        zen += 6371.01 / 149597890.0 * sin(zen); // parallax
-        sun.emplace_back((float)(az / rad), (float)(90.0 - zen / rad));
-    }
-    return sun;
-}
-
 // ----------------------------------------------------------------------- Main
 
 int main(int argc, char** argv)
@@ -296,19 +256,16 @@ int main(int argc, char** argv)
     g_parentExtender = TIFFSetTagExtender(geotiff_tags);
     std::thread gpu(gpu_init); // CUDA starts (about 0.08 s) while the tiles are read
 
-    // the hours of the window as hours since 1 January 00:00 UTC (2026 has 8760), with their names
-    constexpr int kYear = 2026, kHoursInYear = 365 * 24;
-    std::vector<double> hours;
+    // the hours of the window and their sun positions (while CUDA starts), and the names of the hourly bands
+    const std::vector<double> hours = window_hours(day0, day1, hour0, hour1, tz);
+    const std::vector<std::pair<float, float>> sun = sun_positions(lon, lat, kYear, hours);
     std::vector<std::string> names;
-    for (int d = day0; d <= day1; ++d)
+    for (int d = day0; hourly && d <= day1; ++d)
         for (int h = hour0; h <= hour1; ++h) {
-            hours.push_back(std::fmod((d - 1) * 24.0 + h - tz + kHoursInYear, (double)kHoursInYear));
-            if (!hourly) continue;
             char s[48];
             snprintf(s, sizeof(s), "day %d hour %02d", d, h);
             names.push_back(s);
         }
-    const std::vector<std::pair<float, float>> sun = sun_positions(lon, lat, kYear, hours); // while CUDA starts
 
     // Every GeoTIFF in the folder is part of the shadow-casting context, except results of earlier runs (*_sunlit.tif).
     // (No file-system call below may throw while the CUDA thread runs: the error_code forms are used.)
@@ -433,7 +390,7 @@ int main(int argc, char** argv)
             printf("Target %s (%u x %u) at (%d, %d)\n", paths[i].filename().string().c_str(), tiles[i].w, tiles[i].h, ox[i], oy[i]);
         const auto c0 = std::chrono::steady_clock::now();
         if (!scene) {
-            scene = scene_upload(dsm, gw, gh);
+            scene = scene_upload(dsm.data(), gw, gh);
             release = std::thread([d = std::move(dsm)]() mutable { std::vector<float>().swap(d); }); // freed meanwhile
         }
         Raster r = tiles[i]; // the target's grid and georeferencing

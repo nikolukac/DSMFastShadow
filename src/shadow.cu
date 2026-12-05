@@ -166,29 +166,17 @@ __device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int 
 
 // One thread per target pixel: its horizon mask for the column, and the shaded hours. With `blocked` (n * tw * th
 // bytes), the shaded sectors are also marked per pixel.
-// pass 0: every pixel. Checkerboard (--checkerboard): pass 1 the "black" pixels ((lx + ly) even), which also store
-// their shaded-sector masks in `masks`; pass 2 the "white" pixels, which take the mask of their four (black)
-// neighbours when all four agree and cast their own ray otherwise.
 __global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, int y0, int tw, int th,
                         float3 d, float cell, float zmax, Column col, float* __restrict__ shaded, Svo svo,
-                        unsigned char* __restrict__ blocked, int pass, unsigned int* __restrict__ masks)
+                        unsigned char* __restrict__ blocked)
 {
-    const int gx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ly = blockIdx.y * blockDim.y + threadIdx.y;
-    const int lx = pass == 0 ? gx : 2 * gx + ((ly + (pass == 2)) & 1);
     if (lx >= tw || ly >= th) return;
     const int x = x0 + lx, y = y0 + ly;
     const size_t p = (size_t)ly * tw + lx, n_target = (size_t)tw * th;
 
-    unsigned int mask = 0; // the shaded sectors (bit k: sector k of the column)
-    bool known = false;
-    if (pass == 2 && lx > 0 && lx + 1 < tw && ly > 0 && ly + 1 < th) {
-        const unsigned int m = masks[p - 1];
-        known = masks[p + 1] == m && masks[p - tw] == m && masks[p + tw] == m;
-        if (known) mask = m;
-    }
-    if (!known) mask = horizon_mask(dsm, gw, gh, x, y, d, cell, zmax, col, svo);
-    if (pass == 1) masks[p] = mask;
+    const unsigned int mask = horizon_mask(dsm, gw, gh, x, y, d, cell, zmax, col, svo); // bit k: sector k shaded
     if (!mask) return;
     float sh = 0.0f;
     for (int k = 0; k < col.n; ++k)
@@ -204,10 +192,8 @@ __global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, i
 // Returns, per target pixel, the fraction of daytime hours in direct sun. With `hourly`, also one band per entry of
 // `sun` (tw * th each, band after band): 1 in direct sun, 0 in shade or with the sun below kMinAltitudeDeg; each hour
 // uses the ray of its sky sector, so the fraction is the mean of the hourly bands over the daytime hours.
-// checkerboard: half the pixels take their four neighbours' result when the four agree (faster, approximate).
 std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                                   float cell, const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly,
-                                   bool checkerboard)
+                                   float cell, const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly)
 {
     // Bin the daytime hours into sky sectors; each sector's sun is at its centre. Each azimuth column of sectors is
     // traced once, by its horizon.
@@ -243,13 +229,9 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     std::vector<std::vector<unsigned char>> blocked;
     if (hourly) CUDA_CHECK(cudaMalloc(&blocked_d, kMaxAlt * nTarget));
 
-    // with the checkerboard: the shaded-sector masks of the black pixels
-    unsigned int* masks_d = nullptr;
-    if (checkerboard) CUDA_CHECK(cudaMalloc(&masks_d, nTarget * sizeof(unsigned int)));
-
     // one horizon ray per azimuth column the sun visits, for all its sectors
     // 8 x 16 pixels per block, so that a warp is 8 x 4 pixels: its rays walk closer together than in a 16 x 2 warp
-    const dim3 block(8, 16), grid((tw + 7) / 8, (th + 15) / 16), half((tw + 15) / 16, (th + 15) / 16);
+    const dim3 block(8, 16), grid((tw + 7) / 8, (th + 15) / 16);
     const float rad = 3.14159265f / 180.0f;
     int sectors = 0, columns = 0;
     for (int i = 0; i < nAz; ++i) {
@@ -266,12 +248,7 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
         const float az = (i + 0.5f) * kSectorDeg * rad;
         const float3 d = make_float3(sinf(az), -cosf(az), 0.0f); // x east, y south
         if (hourly) CUDA_CHECK(cudaMemset(blocked_d, 0, col.n * nTarget));
-        if (!checkerboard)
-            horizon<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, col, shaded_d, svo, blocked_d, 0, nullptr);
-        else {
-            horizon<<<half, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, col, shaded_d, svo, blocked_d, 1, masks_d);
-            horizon<<<half, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, col, shaded_d, svo, blocked_d, 2, masks_d);
-        }
+        horizon<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, col, shaded_d, svo, blocked_d);
         CUDA_CHECK(cudaGetLastError());
         if (hourly)
             for (int k = 0; k < col.n; ++k) {
@@ -293,7 +270,6 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     CUDA_CHECK(cudaFree(shaded_d));
     CUDA_CHECK(cudaFree(tops_d));
     if (blocked_d) CUDA_CHECK(cudaFree(blocked_d));
-    if (masks_d) CUDA_CHECK(cudaFree(masks_d));
 
     if (hourly) {
         hourly->assign(sun.size() * nTarget, 0.0f);

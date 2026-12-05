@@ -69,7 +69,6 @@ FastShadowGPU <tiles_dir> <target_tile> <lon> <lat> [output.tif]
 | `--start-hour`, `--end-hour` | First and last hour of each of these days, 0–23 (default 0 and 23) |
 | `--timezone` | UTC offset of these hours, e.g. `1` for CET (default `0`, UTC) |
 | `--hourly` | Also write one band per hour of the window |
-| `--checkerboard` | Faster, approximate: every other pixel takes its four neighbours' result where they agree |
 
 The output is a float32 GeoTIFF on the grid and in the CRS of the target tile. Band 1 is
 the fraction of the window's daytime hours (sun at least 1° above the horizon) in direct
@@ -78,13 +77,6 @@ bands 2, 3, ... hold the hours of the window in order (day by day, hour by hour)
 `day D hour HH`: 1 for direct sun, 0 for shade or the sun below 1°. Each hour uses the test
 of its sky sector, so band 1 is the mean of the hourly bands over the daytime hours. The
 hourly bands are stored only on request: for a whole year they would be 8,760 bands.
-
-With `--checkerboard`, only half of the pixels (a checkerboard) cast their rays; each other pixel
-takes the shaded sectors of its four neighbours when all four agree and casts its own ray
-otherwise. On the NYC DSM tiled 8 × 8 (6392 × 3656 pixels) this saves only about 5 % of the GPU
-time since the rays became faster, and 97 % of the pixels keep exactly the same value (99 %
-within 0.01). Single-pixel features, such as a tower top or a gap between neighbours that
-agree, can differ by much more.
 
 ## Example
 

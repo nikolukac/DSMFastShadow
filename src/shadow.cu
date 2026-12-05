@@ -1,9 +1,9 @@
 // GPU part: annual sunlit fraction of a target window inside a larger DSM.
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <utility>
 #include <vector>
 
@@ -36,8 +36,21 @@ struct Svo {
     unsigned int off[kSvoMaxLevels + 1] = {};
 };
 
-static std::vector<float> svo_build(const std::vector<float>& dsm, int gw, int gh, Svo& s)
+// One level of the octree from the level below (level 0: the DSM, sw x sh): each node is the highest of its children.
+__global__ void svo_level(const float* __restrict__ src, int sw, int sh, float* __restrict__ dst, int dw, int dh)
 {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= dw || j >= dh) return;
+    float m = -FLT_MAX;
+    for (int y = 2 * j; y < min(2 * j + 2, sh); ++y)
+        for (int x = 2 * i; x < min(2 * i + 2, sw); ++x) m = fmaxf(m, src[(size_t)y * sw + x]);
+    dst[(size_t)j * dw + i] = m;
+}
+
+// Builds the octree of the DSM on the device (dsm_d: gw x gh) into tops_d. Returns the highest surface (the top node).
+static float svo_build(const float* dsm_d, int gw, int gh, Svo& s, float*& tops_d)
+{
+    s.top = 1;
     while ((1 << s.top) < gw || (1 << s.top) < gh) ++s.top;
     size_t total = 0;
     for (int L = 1, w = gw, h = gh; L <= s.top; ++L) {
@@ -45,19 +58,29 @@ static std::vector<float> svo_build(const std::vector<float>& dsm, int gw, int g
         s.w[L] = w; s.h[L] = h; s.off[L] = (unsigned int)total;
         total += (size_t)w * h;
     }
-    std::vector<float> tops(total, std::numeric_limits<float>::lowest());
-    for (int y = 0; y < gh; ++y)
-        for (int x = 0; x < gw; ++x) {
-            float& n = tops[s.off[1] + (x >> 1) + (size_t)(y >> 1) * s.w[1]];
-            n = std::max(n, dsm[(size_t)y * gw + x]);
-        }
-    for (int L = 2; L <= s.top; ++L)
-        for (int j = 0; j < s.h[L - 1]; ++j)
-            for (int i = 0; i < s.w[L - 1]; ++i) {
-                float& n = tops[s.off[L] + (i >> 1) + (size_t)(j >> 1) * s.w[L]];
-                n = std::max(n, tops[s.off[L - 1] + i + (size_t)j * s.w[L - 1]]);
-            }
-    return tops;
+    CUDA_CHECK(cudaMalloc(&tops_d, total * sizeof(float)));
+    for (int L = 1; L <= s.top; ++L)
+        svo_level<<<dim3((s.w[L] + 15) / 16, (s.h[L] + 15) / 16), dim3(16, 16)>>>(
+            L == 1 ? dsm_d : tops_d + s.off[L - 1], L == 1 ? gw : s.w[L - 1], L == 1 ? gh : s.h[L - 1],
+            tops_d + s.off[L], s.w[L], s.h[L]);
+    CUDA_CHECK(cudaGetLastError());
+    s.tops = tops_d;
+    float zmax;
+    CUDA_CHECK(cudaMemcpy(&zmax, tops_d + s.off[s.top], sizeof(float), cudaMemcpyDeviceToHost));
+    return zmax;
+}
+
+// The sunlit fraction from the shaded hours, in place.
+__global__ void sunlit(float* __restrict__ v, size_t n, float daytime)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) v[i] = daytime > 0.0f ? 1.0f - v[i] / daytime : 0.0f;
+}
+
+// Starts CUDA (creating its context takes about 0.08 s), so that this can overlap the reading of the tiles.
+void gpu_init()
+{
+    CUDA_CHECK(cudaFree(0));
 }
 
 // Moves a ray from cell (ix, iy) to the next cell it has to test, entered at t: one cell on, then (after kSvoRun free
@@ -205,25 +228,18 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
         sector_of[k] = i * nAlt + j;
     }
 
-    float zmax = dsm[0];
-    for (float z : dsm) zmax = std::max(zmax, z);
-
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     printf("GPU: %s\n", prop.name);
 
     const size_t nGrid = (size_t)gw * gh, nTarget = (size_t)tw * th;
-    float *dsm_d, *shaded_d;
+    float *dsm_d, *shaded_d, *tops_d;
     CUDA_CHECK(cudaMalloc(&dsm_d, nGrid * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&shaded_d, nTarget * sizeof(float)));
     CUDA_CHECK(cudaMemcpy(dsm_d, dsm.data(), nGrid * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(shaded_d, 0, nTarget * sizeof(float)));
     Svo svo;
-    const std::vector<float> tops = svo_build(dsm, gw, gh, svo);
-    float* tops_d;
-    CUDA_CHECK(cudaMalloc(&tops_d, tops.size() * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(tops_d, tops.data(), tops.size() * sizeof(float), cudaMemcpyHostToDevice));
-    svo.tops = tops_d;
+    const float zmax = svo_build(dsm_d, gw, gh, svo, tops_d); // the octree, and the highest surface
 
     // with `hourly`: which target pixels each sector blocks
     unsigned char* blocked_d = nullptr;
@@ -269,17 +285,18 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
         sectors += col.n;
         ++columns;
     }
+    sunlit<<<(unsigned int)((nTarget + 255) / 256), 256>>>(shaded_d, nTarget, daytime);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<float> lit(nTarget); // allocated while the GPU works
     CUDA_CHECK(cudaDeviceSynchronize());
     printf("Traced %d azimuths for %d sky sectors (%g daytime hours)\n", columns, sectors, daytime);
 
-    std::vector<float> lit(nTarget);
     CUDA_CHECK(cudaMemcpy(lit.data(), shaded_d, nTarget * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaFree(dsm_d));
     CUDA_CHECK(cudaFree(shaded_d));
     CUDA_CHECK(cudaFree(tops_d));
     if (blocked_d) CUDA_CHECK(cudaFree(blocked_d));
     if (masks_d) CUDA_CHECK(cudaFree(masks_d));
-    for (float& v : lit) v = daytime > 0.0f ? 1.0f - v / daytime : 0.0f;
 
     if (hourly) {
         hourly->assign(sun.size() * nTarget, 0.0f);

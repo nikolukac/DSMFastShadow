@@ -9,7 +9,8 @@ by default, or over chosen days and hours, optionally with one band per hour.
 
 ## How it works
 
-1. All GeoTIFF tiles in a folder are mosaicked into one height grid.
+1. All GeoTIFF tiles in a folder are decoded in parallel into one height grid (the mosaic),
+   while CUDA starts; the octree below is built on the GPU.
 2. Hourly sun positions (one year, or the chosen days and hours) are computed for the given
    longitude and latitude with the PSA algorithm (Blanco-Muriel et al., *Solar Energy* 70(5), 2001).
 3. Daytime hours (sun at least 1° above the horizon) are binned into 5° × 5° sky sectors.

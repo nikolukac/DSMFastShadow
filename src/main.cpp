@@ -21,6 +21,7 @@ namespace fs = std::filesystem;
 std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
                                    float cell, const std::vector<std::pair<float, float>>& sun,
                                    std::vector<float>* hourly, bool checkerboard); // shadow.cu
+void gpu_init();                                                                  // shadow.cu
 
 [[noreturn]] static void die(const std::string& msg)
 {
@@ -52,6 +53,7 @@ static void geotiff_tags(TIFF* tif)
 // Single-band float raster with the georeferencing needed to place and write it.
 struct Raster {
     uint32_t w = 0, h = 0;
+    uint32_t block_h = 0; // rows per strip or tile, when read
     std::vector<float> z;
     std::vector<double> scale, tie, geoDoubles; // tie[3], tie[4]: map x, y of the top-left corner
     std::vector<uint16_t> geoKeys;
@@ -66,7 +68,8 @@ static std::vector<T> get_array(TIFF* tif, uint32_t tag)
     return TIFFGetField(tif, tag, &n, &p) && p ? std::vector<T>(p, p + n) : std::vector<T>();
 }
 
-static Raster read_tiff(const fs::path& path)
+// Size, block height and georeferencing of a single-band float32 GeoTIFF; read_blocks reads its heights.
+static Raster read_header(const fs::path& path)
 {
     const std::string name = path.string();
     TIFF* tif = TIFFOpen(name.c_str(), "r");
@@ -89,24 +92,45 @@ static Raster read_tiff(const fs::path& path)
     if (TIFFGetField(tif, kGeoAscii, &ascii) && ascii) r.geoAscii = ascii;
     if (r.scale.size() < 2 || r.tie.size() < 6) die(name + ": missing GeoTIFF pixel scale or tiepoint");
 
-    r.z.resize((size_t)r.w * r.h);
-    if (TIFFIsTiled(tif)) {
-        uint32_t bw = 0, bh = 0;
-        TIFFGetField(tif, TIFFTAG_TILEWIDTH, &bw);
-        TIFFGetField(tif, TIFFTAG_TILELENGTH, &bh);
-        std::vector<float> buf((size_t)bw * bh);
-        for (uint32_t y = 0; y < r.h; y += bh)
-            for (uint32_t x = 0; x < r.w; x += bw) {
-                if (TIFFReadTile(tif, buf.data(), x, y, 0, 0) < 0) die("Read error in " + name);
-                for (uint32_t k = 0; k < bh && y + k < r.h; ++k)
-                    std::copy_n(&buf[(size_t)k * bw], std::min(bw, r.w - x), &r.z[(size_t)(y + k) * r.w + x]);
-            }
-    } else {
-        for (uint32_t y = 0; y < r.h; ++y)
-            if (TIFFReadScanline(tif, &r.z[(size_t)y * r.w], y) < 0) die("Read error in " + name);
-    }
+    if (TIFFIsTiled(tif)) TIFFGetField(tif, TIFFTAG_TILELENGTH, &r.block_h);
+    else TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &r.block_h);
+    r.block_h = std::max(1u, std::min(r.block_h, r.h));
     TIFFClose(tif);
     return r;
+}
+
+// Decodes the strips (or rows of tiles) b0 .. b1 - 1 of a GeoTIFF into `dst`, the place of its top-left pixel in the
+// mosaic (row stride `stride`), up to `cols` columns and `rows` rows. Each call opens its own handle, so that calls can
+// run in parallel threads.
+static void read_blocks(const fs::path& path, uint32_t b0, uint32_t b1, float* dst, size_t stride, uint32_t cols,
+                        uint32_t rows)
+{
+    const std::string name = path.string();
+    TIFF* tif = TIFFOpen(name.c_str(), "r");
+    if (!tif) die("Cannot open " + name);
+    uint32_t w = 0, h = 0, bw = 0, bh = 0;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+    const bool tiled = TIFFIsTiled(tif);
+    if (tiled) {
+        TIFFGetField(tif, TIFFTAG_TILEWIDTH, &bw);
+        TIFFGetField(tif, TIFFTAG_TILELENGTH, &bh);
+    } else {
+        bw = w;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &bh);
+        bh = std::min(bh, h);
+    }
+    std::vector<float> buf((size_t)bw * bh);
+    for (uint32_t b = b0; b < b1; ++b) {
+        const uint32_t y = b * bh;
+        for (uint32_t x = 0; x < w; x += bw) {
+            if ((tiled ? TIFFReadTile(tif, buf.data(), x, y, 0, 0) : TIFFReadEncodedStrip(tif, b, buf.data(), -1)) < 0)
+                die("Read error in " + name);
+            for (uint32_t k = 0; k < bh && y + k < rows; ++k)
+                if (x < cols) std::copy_n(&buf[(size_t)k * bw], std::min(bw, cols - x), dst + (size_t)(y + k) * stride + x);
+        }
+    }
+    TIFFClose(tif);
 }
 
 // Writes r.z as band 1 and, if given, `extra` (one w * h band after another) as bands 2, 3, ...; `names` (one per
@@ -254,6 +278,7 @@ int main(int argc, char** argv)
     const float lon = std::stof(pos[2]), lat = std::stof(pos[3]);
     const fs::path out = pos.size() > 4 ? fs::path(pos[4]) : fs::path(target.stem().string() + "_sunlit.tif");
     g_parentExtender = TIFFSetTagExtender(geotiff_tags);
+    std::thread gpu(gpu_init); // CUDA starts (about 0.08 s) while the tiles are read
 
     // the hours of the window as hours since 1 January 00:00 UTC (2026 has 8760), with their names
     constexpr int kYear = 2026, kHoursInYear = 365 * 24;
@@ -279,7 +304,7 @@ int main(int argc, char** argv)
     if (paths.empty()) die("No GeoTIFFs in " + dir.string());
 
     std::vector<Raster> tiles;
-    for (const auto& p : paths) tiles.push_back(read_tiff(p));
+    for (const auto& p : paths) tiles.push_back(read_header(p));
 
     // Mosaic all tiles on one grid (same square pixel size required).
     const double cell = tiles[0].scale[0];
@@ -295,17 +320,39 @@ int main(int argc, char** argv)
     const int gw = (int)std::lround((maxX - minX) / cell), gh = (int)std::lround((maxY - minY) / cell);
     std::vector<float> dsm((size_t)gw * gh, 0.0f);
 
-    int tgt = -1, tx = 0, ty = 0;
+    int tgt = -1;
+    std::vector<int> ox(tiles.size()), oy(tiles.size());
     for (size_t k = 0; k < tiles.size(); ++k) {
-        Raster& t = tiles[k];
-        const int ox = (int)std::lround((t.tie[3] - minX) / cell), oy = (int)std::lround((maxY - t.tie[4]) / cell);
-        const int w = std::min((int)t.w, gw - ox), h = std::min((int)t.h, gh - oy);
-        for (int y = 0; y < h; ++y)
-            std::copy_n(&t.z[(size_t)y * t.w], w, &dsm[(size_t)(oy + y) * gw + ox]);
-        t.z = {};
-        if (paths[k].filename() == target) { tgt = (int)k; tx = ox; ty = oy; }
+        ox[k] = (int)std::lround((tiles[k].tie[3] - minX) / cell);
+        oy[k] = (int)std::lround((maxY - tiles[k].tie[4]) / cell);
+        if (paths[k].filename() == target) tgt = (int)k;
     }
     if (tgt < 0) die("Target tile " + target.string() + " is not in " + dir.string());
+
+    // Decode the tiles straight into the mosaic, in parallel: each tile's strips (or rows of tiles) in chunks.
+    struct Chunk { size_t tile; uint32_t b0, b1; };
+    std::vector<Chunk> chunks;
+    const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    size_t blocks = 0;
+    for (const Raster& t : tiles) blocks += (t.h + t.block_h - 1) / t.block_h;
+    const uint32_t per_chunk = (uint32_t)std::max<size_t>(1, blocks / (2 * threads));
+    for (size_t k = 0; k < tiles.size(); ++k)
+        for (uint32_t b = 0, n = (tiles[k].h + tiles[k].block_h - 1) / tiles[k].block_h; b < n; b += per_chunk)
+            chunks.push_back({k, b, std::min(n, b + per_chunk)});
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        for (size_t i; (i = next++) < chunks.size();) {
+            const Chunk& c = chunks[i];
+            const Raster& t = tiles[c.tile];
+            const int cols = std::min((int)t.w, gw - ox[c.tile]), rows = std::min((int)t.h, gh - oy[c.tile]);
+            if (cols > 0 && rows > 0)
+                read_blocks(paths[c.tile], c.b0, c.b1, &dsm[(size_t)oy[c.tile] * gw + ox[c.tile]], gw, cols, rows);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned k = 0; k < std::min<size_t>(threads, chunks.size()); ++k) pool.emplace_back(work);
+    for (std::thread& th : pool) th.join();
+    const int tx = ox[tgt], ty = oy[tgt];
     Raster& t = tiles[tgt];
     printf("%zu tiles, mosaic %d x %d px, pixel %g m; target %s (%u x %u) at (%d, %d)\n",
            tiles.size(), gw, gh, cell, target.string().c_str(), t.w, t.h, tx, ty);
@@ -319,6 +366,7 @@ int main(int argc, char** argv)
     if (checkerboard) printf("Checkerboard: every other pixel takes its neighbours' result where they agree\n");
 
     std::vector<float> bands;
+    gpu.join();
     const auto t0 = std::chrono::steady_clock::now();
     t.z = sunlit_fraction(dsm, gw, gh, tx, ty, (int)t.w, (int)t.h, (float)cell, sun_positions(lon, lat, kYear, hours),
                           hourly ? &bands : nullptr, checkerboard);

@@ -13,15 +13,18 @@ by default, or over chosen days and hours, optionally with one band per hour.
 2. Hourly sun positions (one year, or the chosen days and hours) are computed for the given
    longitude and latitude with the PSA algorithm (Blanco-Muriel et al., *Solar Energy* 70(5), 2001).
 3. Daytime hours (sun at least 1° above the horizon) are binned into 5° × 5° sky sectors.
-4. For every sector the sun visits, each pixel of the target tile traces one ray towards
-   the sector centre through the whole mosaic. If the surface blocks the ray, the pixel
-   is shaded for all hours of that sector.
+4. For every azimuth the sun visits, each pixel of the target tile finds its horizon in that
+   direction: the steepest slope from the pixel to a surface of the whole mosaic. The pixel is
+   shaded for all hours of every sector of that azimuth whose sun (the sector centre) is below
+   the horizon.
 5. The output is `1 - shaded hours / daytime hours`.
 
-Each sector is one CUDA kernel launch with one thread per target pixel. The rays are cast
-through a sparse voxel octree (SVO) of the height grid: each octree node stores the highest
-surface in its footprint, so a ray jumps over every node it passes above and tests cells one
-by one only near surfaces. In the example, 4,337 daytime hours collapse into 264 sectors.
+Each azimuth is one CUDA kernel launch with one thread per target pixel, which casts one
+horizontal ray through a sparse voxel octree (SVO) of the height grid. Each octree node stores
+the highest surface in its footprint, so the ray jumps over every node that stays below its
+current horizon and tests cells one by one only near surfaces; it ends as soon as the horizon
+is above the azimuth's highest sun or nothing ahead can rise above it. In the example, 4,337
+daytime hours collapse into 264 sectors in 47 azimuths.
 
 ## Build
 
@@ -68,7 +71,7 @@ The output is a float32 GeoTIFF on the grid and in the CRS of the target tile. B
 the fraction of the window's daytime hours (sun at least 1° above the horizon) in direct
 sun: 1 means direct sun in every daytime hour, 0 shade in all of them. With `--hourly`,
 bands 2, 3, ... hold the hours of the window in order (day by day, hour by hour), named
-`day D hour HH`: 1 for direct sun, 0 for shade or the sun below 1°. Each hour uses the ray
+`day D hour HH`: 1 for direct sun, 0 for shade or the sun below 1°. Each hour uses the test
 of its sky sector, so band 1 is the mean of the hourly bands over the daytime hours. The
 hourly bands are stored only on request: for a whole year they would be 8,760 bands.
 
@@ -88,8 +91,8 @@ build/Release/FastShadowGPU example/tiles nDMP_549_157.tif 15.6459 46.5547
 ```
 9 tiles, mosaic 6000 x 6000 px, pixel 0.5 m; target nDMP_549_157.tif (2000 x 2000) at (2000, 2000)
 GPU: NVIDIA GeForce RTX 4090
-Traced 264 sky sectors (4337 daytime hours)
-Shadowing: 0.29 s
+Traced 47 azimuths for 264 sky sectors (4337 daytime hours)
+Shadowing: 0.26 s
 Wrote nDMP_549_157_sunlit.tif
 ```
 
@@ -104,8 +107,8 @@ build/Release/FastShadowGPU example/tiles nDMP_549_157.tif 15.6459 46.5547 solst
 9 tiles, mosaic 6000 x 6000 px, pixel 0.5 m; target nDMP_549_157.tif (2000 x 2000) at (2000, 2000)
 Window: days 172-172, hours 04-21 (UTC+1), 18 hours, one band per hour
 GPU: NVIDIA GeForce RTX 4090
-Traced 15 sky sectors (15 daytime hours)
-Shadowing: 0.21 s
+Traced 15 azimuths for 15 sky sectors (15 daytime hours)
+Shadowing: 0.22 s
 Wrote solstice.tif
 ```
 
@@ -144,7 +147,8 @@ The result also carries `transform` and `crs` (rasterio) for writing or plotting
   for the lowest sun that matters: at 5° elevation, a 30 m building casts a 340 m shadow.
 - Every GeoTIFF in the folder is loaded, so keep only the target and its neighbours there.
 - All hours in a sky sector share the shadow test of the sector centre.
-- A ray starts two pixels away from its pixel, to avoid self-shadowing on the pixel's own surface.
+- A sector's sun counts surfaces from two pixels away along its direction (2 cos(altitude)
+  pixels horizontally), to avoid self-shadowing on the pixel's own surface.
 - Sun positions are for 2026, at the full hours of `--timezone` (UTC by default). Over a
   whole year the time zone does not change the result; for a window of hours it does.
 - Days and hours form one window per day (e.g. 8:00–16:00 of every day in June); a window

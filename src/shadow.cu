@@ -90,41 +90,71 @@ __device__ bool svo_step(const Svo& s, int gw, int gh, float zmax, int& ix, int&
     return true;
 }
 
-// One thread per target pixel: cast a ray towards direction d over the DSM (cells along x and y, heights in metres,
-// SVO-based traversal) and add `hours` if it is blocked; with `blocked`, also mark the pixel there.
-__global__ void trace(const float* __restrict__ dsm, int gw, int gh, int x0, int y0, int tw, int th,
-                      float3 d, float cell, float zmax, float hours, float* __restrict__ shaded, Svo svo,
-                      unsigned char* __restrict__ blocked)
+// The sky sectors the sun visits in one azimuth column, by altitude (ascending).
+constexpr int kMaxAlt = 18; // 90 / kSectorDeg
+struct Column {
+    int n = 0;
+    float tan_alt[kMaxAlt];     // tangent of the sector-centre altitude
+    float start[kMaxAlt];       // where the sector's sun ray starts: two cells along it, 2 cos(altitude) cells out
+    float hours[kMaxAlt];       // the sector's hours
+};
+
+// One thread per target pixel: one horizontal ray along the column's azimuth (d: unit vector in x, y) finds the
+// pixel's horizon there, the steepest slope from the pixel to a surface that is kHitEps above the line. A sector is
+// shaded when the horizon is steeper than its sun. As a sun ray, the horizon starts two cells out along the sun's
+// direction (to avoid self-shadowing on the pixel's own surface): the cells nearer than the lowest sun's start are
+// tested for each sector that starts before them; beyond, the ray is the SVO traversal of a line whose slope starts at
+// the column's lowest sun (lower horizons change nothing) and rises to every surface above it, and it ends above the
+// highest sun of the column or above all surfaces. With `blocked` (n * tw * th bytes), the shaded sectors are also
+// marked per pixel.
+__global__ void horizon(const float* __restrict__ dsm, int gw, int gh, int x0, int y0, int tw, int th,
+                        float3 d, float cell, float zmax, Column col, float* __restrict__ shaded, Svo svo,
+                        unsigned char* __restrict__ blocked)
 {
     const int lx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tw || ly >= th) return;
     const int x = x0 + lx, y = y0 + ly;
 
-    // Start two cells along the ray to avoid self-shadowing on the pixel's own surface.
-    const float ox = x + 0.5f + 2.0f * d.x;
-    const float oy = y + 0.5f + 2.0f * d.y;
-    const float dz = d.z * cell; // metres climbed per cell of path
-    const float oz = dsm[(size_t)y * gw + x] + 2.0f * dz;
+    const float ox = x + 0.5f, oy = y + 0.5f;            // the line starts at the pixel centre ...
+    const float oz = dsm[(size_t)y * gw + x] + kHitEps;   // ... kHitEps above the surface
+    float slope = col.tan_alt[0];                         // metres per metre
+    const float top_slope = col.tan_alt[col.n - 1];
+    const float near_end = col.start[0];                  // the lowest sun starts farthest out
+    bool above = false;                                   // a surface rose above the lowest sun's line
+    unsigned int near_mask = 0;                           // sectors shaded by a cell nearer than near_end
 
-    int ix = (int)floorf(ox), iy = (int)floorf(oy);
+    const float s0 = col.start[col.n - 1];                // the highest sun starts nearest
+    int ix = (int)floorf(ox + s0 * d.x), iy = (int)floorf(oy + s0 * d.y);
     const int sx = d.x >= 0.0f ? 1 : -1, sy = d.y >= 0.0f ? 1 : -1;
     const float dtx = 1.0f / fmaxf(fabsf(d.x), 1e-8f), dty = 1.0f / fmaxf(fabsf(d.y), 1e-8f);
     float tx = (sx > 0 ? ix + 1.0f - ox : ox - ix) * dtx;
     float ty = (sy > 0 ? iy + 1.0f - oy : oy - iy) * dty;
 
     for (int run = 0;;) {
-        float t;
-        if (!svo_step(svo, gw, gh, zmax, ix, iy, t, tx, ty, sx, sy, dtx, dty, ox, oy, oz, d, dz, run)) return;
-
-        const float z = oz + dz * t;
-        if ((unsigned)ix >= (unsigned)gw || (unsigned)iy >= (unsigned)gh || z > zmax) return;
-        if (dsm[(size_t)iy * gw + ix] - z > kHitEps) {
-            shaded[ly * tw + lx] += hours;
-            if (blocked) blocked[ly * tw + lx] = 1;
-            return;
+        float t; // cells from the pixel centre
+        if (!svo_step(svo, gw, gh, zmax, ix, iy, t, tx, ty, sx, sy, dtx, dty, ox, oy, oz, d, slope * cell, run)) break;
+        if ((unsigned)ix >= (unsigned)gw || (unsigned)iy >= (unsigned)gh) break;
+        const float h = dsm[(size_t)iy * gw + ix];
+        if (t <= near_end) {                              // a near cell: only the suns that start before it see it
+            for (int k = 0; k < col.n; ++k)
+                if (t > col.start[k] && h - (oz + col.tan_alt[k] * cell * t) > 0.0f) near_mask |= 1u << k;
+        }
+        else if (h - (oz + slope * cell * t) > 0.0f) {    // the line passes below this surface: steepen it
+            slope = (h - oz) / (t * cell);
+            above = true;
+            if (slope > top_slope) break;                 // every sun of the column is blocked
         }
     }
+    if (!above && !near_mask) return;
+    const size_t p = (size_t)ly * tw + lx, n_target = (size_t)tw * th;
+    float sh = 0.0f;
+    for (int k = 0; k < col.n; ++k)
+        if (((near_mask >> k) & 1u) || (above && slope > col.tan_alt[k])) {
+            sh += col.hours[k];
+            if (blocked) blocked[k * n_target + p] = 1;
+        }
+    shaded[p] += sh;
 }
 
 // dsm: gw x gh heights (m), row-major, north up. Target window: (x0, y0, tw, th).
@@ -135,7 +165,8 @@ __global__ void trace(const float* __restrict__ dsm, int gw, int gh, int x0, int
 std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh, int x0, int y0, int tw, int th,
                                    float cell, const std::vector<std::pair<float, float>>& sun, std::vector<float>* hourly)
 {
-    // Bin the daytime hours into sky sectors; each sector is traced once, from its centre.
+    // Bin the daytime hours into sky sectors; each sector's sun is at its centre. Each azimuth column of sectors is
+    // traced once, by its horizon.
     const int nAz = (int)(360.0f / kSectorDeg), nAlt = (int)(90.0f / kSectorDeg);
     std::vector<float> hours(nAz * nAlt, 0.0f);
     std::vector<int> sector_of(sun.size(), -1); // the sector of each daytime hour
@@ -169,32 +200,43 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     CUDA_CHECK(cudaMemcpy(tops_d, tops.data(), tops.size() * sizeof(float), cudaMemcpyHostToDevice));
     svo.tops = tops_d;
 
-    // with `hourly`: which target pixels each traced sector blocks
+    // with `hourly`: which target pixels each sector blocks
     unsigned char* blocked_d = nullptr;
     std::vector<int> slot(nAz * nAlt, -1);
     std::vector<std::vector<unsigned char>> blocked;
-    if (hourly) CUDA_CHECK(cudaMalloc(&blocked_d, nTarget));
+    if (hourly) CUDA_CHECK(cudaMalloc(&blocked_d, kMaxAlt * nTarget));
 
+    // one horizon ray per azimuth column the sun visits, for all its sectors
     const dim3 block(16, 16), grid((tw + 15) / 16, (th + 15) / 16);
     const float rad = 3.14159265f / 180.0f;
-    int sectors = 0;
-    for (int i = 0; i < nAz; ++i)
-        for (int j = 0; j < nAlt; ++j) {
-            if (hours[i * nAlt + j] == 0.0f) continue;
-            const float az = (i + 0.5f) * kSectorDeg * rad, alt = (j + 0.5f) * kSectorDeg * rad;
-            const float3 d = make_float3(cosf(alt) * sinf(az), -cosf(alt) * cosf(az), sinf(alt)); // x east, y south
-            if (hourly) CUDA_CHECK(cudaMemset(blocked_d, 0, nTarget));
-            trace<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, hours[i * nAlt + j], shaded_d, svo, blocked_d);
-            CUDA_CHECK(cudaGetLastError());
-            if (hourly) {
-                slot[i * nAlt + j] = (int)blocked.size();
-                blocked.emplace_back(nTarget);
-                CUDA_CHECK(cudaMemcpy(blocked.back().data(), blocked_d, nTarget, cudaMemcpyDeviceToHost));
+    int sectors = 0, columns = 0;
+    for (int i = 0; i < nAz; ++i) {
+        Column col;
+        int js[kMaxAlt];
+        for (int j = 0; j < nAlt; ++j)
+            if (hours[i * nAlt + j] > 0.0f) {
+                js[col.n] = j;
+                col.tan_alt[col.n] = tanf((j + 0.5f) * kSectorDeg * rad);
+                col.start[col.n] = 2.0f * cosf((j + 0.5f) * kSectorDeg * rad);
+                col.hours[col.n++] = hours[i * nAlt + j];
             }
-            ++sectors;
-        }
+        if (col.n == 0) continue;
+        const float az = (i + 0.5f) * kSectorDeg * rad;
+        const float3 d = make_float3(sinf(az), -cosf(az), 0.0f); // x east, y south
+        if (hourly) CUDA_CHECK(cudaMemset(blocked_d, 0, col.n * nTarget));
+        horizon<<<grid, block>>>(dsm_d, gw, gh, x0, y0, tw, th, d, cell, zmax, col, shaded_d, svo, blocked_d);
+        CUDA_CHECK(cudaGetLastError());
+        if (hourly)
+            for (int k = 0; k < col.n; ++k) {
+                slot[i * nAlt + js[k]] = (int)blocked.size();
+                blocked.emplace_back(nTarget);
+                CUDA_CHECK(cudaMemcpy(blocked.back().data(), blocked_d + k * nTarget, nTarget, cudaMemcpyDeviceToHost));
+            }
+        sectors += col.n;
+        ++columns;
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
-    printf("Traced %d sky sectors (%g daytime hours)\n", sectors, daytime);
+    printf("Traced %d azimuths for %d sky sectors (%g daytime hours)\n", columns, sectors, daytime);
 
     std::vector<float> lit(nTarget);
     CUDA_CHECK(cudaMemcpy(lit.data(), shaded_d, nTarget * sizeof(float), cudaMemcpyDeviceToHost));

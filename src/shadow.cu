@@ -106,7 +106,8 @@ __device__ bool svo_step(const Svo& s, int gw, int gh, float zmax, int& ix, int&
         else          { t = ex; ix = sx > 0 ? x0 + S : x0 - 1; iy = min(max((int)floorf(oy + t * d.y), y0), y0 + S - 1); }
         if (L < s.top) ++L;
     }
-    if (!jumped) { run = 0; return true; }
+    run = 0; // the next probe after kSvoRun more cells, also after jumps (the node below was just found not free)
+    if (!jumped) return true;
     tx = (sx > 0 ? ix + 1.0f - ox : ox - ix) * dtx;
     ty = (sy > 0 ? iy + 1.0f - oy : oy - iy) * dty;
     return true;
@@ -133,7 +134,7 @@ __device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int 
                                      float zmax, const Column& col, const Svo& svo)
 {
     const float ox = x + 0.5f, oy = y + 0.5f;            // the line starts at the pixel centre ...
-    const float oz = dsm[(size_t)y * gw + x] + kHitEps;   // ... kHitEps above the surface
+    const float oz = dsm[(unsigned)y * gw + x] + kHitEps; // ... kHitEps above the surface (32-bit indices: < 2^32 cells)
     int kb = 0;                                           // sectors 0 .. kb - 1 are below a far surface
     float line = col.tan_alt[0] * cell;                   // the slope of sector kb's line, metres per cell
     const float near_end = col.start[0];                  // the lowest sun starts farthest out
@@ -150,7 +151,7 @@ __device__ unsigned int horizon_mask(const float* __restrict__ dsm, int gw, int 
         float t; // cells from the pixel centre
         if (!svo_step(svo, gw, gh, zmax, ix, iy, t, tx, ty, sx, sy, dtx, dty, ox, oy, oz, d, line, run)) break;
         if ((unsigned)ix >= (unsigned)gw || (unsigned)iy >= (unsigned)gh) break;
-        const float h = dsm[(size_t)iy * gw + ix];
+        const float h = dsm[(unsigned)iy * gw + ix];
         if (t <= near_end) {                              // a near cell: only the suns that start before it see it
             for (int k = 0; k < col.n; ++k)
                 if (t > col.start[k] && h - (oz + col.tan_alt[k] * cell * t) > 0.0f) mask |= 1u << k;
@@ -215,6 +216,7 @@ std::vector<float> sunlit_fraction(const std::vector<float>& dsm, int gw, int gh
     printf("GPU: %s\n", prop.name);
 
     const size_t nGrid = (size_t)gw * gh, nTarget = (size_t)tw * th;
+    if (nGrid >> 32) { fprintf(stderr, "The mosaic has more than 2^32 cells\n"); exit(1); } // the kernel's indices
     float *dsm_d, *shaded_d, *tops_d;
     CUDA_CHECK(cudaMalloc(&dsm_d, nGrid * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&shaded_d, nTarget * sizeof(float)));

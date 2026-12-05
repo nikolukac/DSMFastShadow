@@ -1,8 +1,8 @@
 # FastShadowGPU
 
 GPU-accelerated shadowing over high-resolution digital surface models (DSMs).
-For one target tile, FastShadowGPU computes the fraction of daytime hours in which each
-pixel gets direct sun, with the neighbouring tiles as shadow casters: over a whole year
+For a target tile (or several), FastShadowGPU computes the fraction of daytime hours in which
+each pixel gets direct sun, with the neighbouring tiles as shadow casters: over a whole year
 by default, or over chosen days and hours, optionally with one band per hour.
 
 ![Example input and output](example/preview.png)
@@ -14,10 +14,10 @@ by default, or over chosen days and hours, optionally with one band per hour.
 2. Hourly sun positions (one year, or the chosen days and hours) are computed for the given
    longitude and latitude with the PSA algorithm (Blanco-Muriel et al., *Solar Energy* 70(5), 2001).
 3. Daytime hours (sun at least 1° above the horizon) are binned into 5° × 5° sky sectors.
-4. For every azimuth the sun visits, each pixel of the target tile finds its horizon in that
-   direction: the steepest slope from the pixel to a surface of the whole mosaic. The pixel is
-   shaded for all hours of every sector of that azimuth whose sun (the sector centre) is below
-   the horizon.
+4. For every azimuth the sun visits, each pixel of the target tile finds which of that
+   azimuth's sectors are blocked: a sector's sun (the sector centre) is blocked when a surface
+   of the whole mosaic rises above the line from the pixel at the sun's slope. The pixel is
+   shaded for all hours of the blocked sectors.
 5. The output is `1 - shaded hours / daytime hours`.
 
 Each azimuth is one CUDA kernel launch with one thread per target pixel, which casts one
@@ -64,14 +64,14 @@ FastShadowGPU <tiles_dir> <target_tile>[,<target_tile>...] <lon> <lat> [output]
 | `tiles_dir` | Folder with the target tile and its neighbours: single-band float32 GeoTIFFs, north up, same square pixel size, heights in metres |
 | `target_tile` | File name of the tile to compute; several, comma-separated, or `"*"` for every tile in the folder |
 | `lon`, `lat` | Longitude and latitude of the site in degrees, for the sun path |
-| `output` | Output file, by default `<target>_sunlit.tif` in the current folder; with several targets, the folder for their `<target>_sunlit.tif` files |
+| `output` | Output file, by default `<target>_sunlit.tif` in the current folder; with a comma list or `"*"`, the folder (created if needed) for their `<target>_sunlit.tif` files |
 | `--start-day`, `--end-day` | First and last day of the year, 1–365 (default 1 and 365) |
 | `--start-hour`, `--end-hour` | First and last hour of each of these days, 0–23 (default 0 and 23) |
 | `--timezone` | UTC offset of these hours, e.g. `1` for CET (default `0`, UTC) |
 | `--hourly` | Also write one band per hour of the window |
 
 The output is a float32 GeoTIFF on the grid and in the CRS of the target tile, DEFLATE-compressed
-at zlib's fastest level (files about 10 % larger than at the default level). Band 1 is
+at zlib's fastest level (files 3-12 % larger than at the default level). Band 1 is
 the fraction of the window's daytime hours (sun at least 1° above the horizon) in direct
 sun: 1 means direct sun in every daytime hour, 0 shade in all of them. With `--hourly`,
 bands 2, 3, ... hold the hours of the window in order (day by day, hour by hour), named
@@ -162,15 +162,18 @@ print(len(tiles), tiles[4].sunlit.mean())  # 9 0.51: every tile in one run, as a
 
 The result also carries `transform` and `crs` (rasterio) for writing or plotting; pass
 `output="file.tif"` to keep the GeoTIFF as well (with several targets, `output` is a folder).
-A list of file names, or `"*"`, gives a list of results from one run.
+A list of file names (also a list of one), a comma-separated string, or `"*"`, gives a list of
+results from one run, each with its tile's file name in `name`.
 
 ## Limitations
 
 - Shadows cast from outside the mosaic are missing. Give the target enough neighbours
   for the lowest sun that matters: at 5° elevation, a 30 m building casts a 340 m shadow.
 - Every GeoTIFF in the folder is loaded into one mosaic on the GPU, so keep only the targets
-  and their neighbours there; the mosaic must fit into the GPU's memory (about 5.3 bytes per
-  pixel) and stay below 2^32 pixels.
+  and their neighbours there; results of earlier runs (`*_sunlit.tif`) are skipped. The
+  mosaic must fit into the GPU's memory (about 5.3 bytes per mosaic pixel, plus 4 bytes per
+  target pixel, and 18 more with `--hourly`) and into the host's (4 bytes per mosaic pixel),
+  with below 2^32 pixels and no side above 2^30.
 - All hours in a sky sector share the shadow test of the sector centre.
 - A sector's sun counts surfaces from two pixels away along its direction (2 cos(altitude)
   pixels horizontally), to avoid self-shadowing on the pixel's own surface.

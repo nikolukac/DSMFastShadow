@@ -144,10 +144,11 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
                        const std::vector<std::string>& names = {})
 {
     const std::string name = path.string();
+    const fs::path part = fs::path(path) += ".part"; // written under this name, renamed when complete
     const size_t plane = (size_t)r.w * r.h;
     const bool big = (plane + extra.size()) * sizeof(float) > (size_t)3 << 30; // BigTIFF above 3 GiB of bands
-    TIFF* tif = TIFFOpen(name.c_str(), big ? "w8" : "w");
-    if (!tif) die("Cannot create " + name);
+    TIFF* tif = TIFFOpen(part.string().c_str(), big ? "w8" : "w");
+    if (!tif) die("Cannot create " + part.string());
     const uint16_t bands = (uint16_t)(1 + extra.size() / plane);
 
     TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, r.w);
@@ -198,7 +199,7 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
                 const uint16_t b = (uint16_t)(s / per_band);
                 const uint32_t y = (uint32_t)(s % per_band) * kRows, rows = std::min(kRows, r.h - y);
                 const float* src = (b == 0 ? r.z.data() : extra.data() + (b - 1) * plane) + (size_t)y * r.w;
-                deflateReset(&z);
+                if (deflateReset(&z) != Z_OK) { failed = true; break; }
                 z.next_in = (Bytef*)src;
                 z.avail_in = (uInt)(rows * r.w * sizeof(float));
                 z.next_out = packed.get() + i * bound;
@@ -217,6 +218,9 @@ static void write_tiff(const fs::path& path, const Raster& r, const std::vector<
                 die("Write error in " + name);
     }
     TIFFClose(tif);
+    std::error_code ec;
+    fs::rename(part, path, ec);
+    if (ec) die("Cannot rename " + part.string() + " to " + name);
 }
 
 // --------------------------------------------------------------- Sun position
@@ -278,7 +282,8 @@ int main(int argc, char** argv)
                "         [--start-day D] [--end-day D] [--start-hour H] [--end-hour H] [--timezone UTC_OFFSET] [--hourly]\n"
                "  One target: `output` is the output file (default <target>_sunlit.tif). Several targets (comma-separated,\n"
                "  or \"*\" for every tile in the folder) are computed in one run on the same mosaic: `output` is then a\n"
-               "  folder (default the current one) for the <target>_sunlit.tif files.\n"
+               "  folder (default the current one) for the <target>_sunlit.tif files. Files named *_sunlit.tif in\n"
+               "  tiles_dir are not read as tiles.\n"
                "  Days of the year 1-365 and hours 0-23 (inclusive, local time of --timezone, default UTC); default the\n"
                "  whole year. Band 1: the fraction of the window's daytime hours in direct sun. --hourly adds one band per\n"
                "  hour of the window (1 direct sun, 0 shade or sun below 1 degree).\n");
@@ -305,36 +310,57 @@ int main(int argc, char** argv)
         }
     const std::vector<std::pair<float, float>> sun = sun_positions(lon, lat, kYear, hours); // while CUDA starts
 
-    // Every GeoTIFF in the folder is part of the shadow-casting context.
-    if (!fs::is_directory(dir)) die("Not a folder: " + dir.string());
+    // Every GeoTIFF in the folder is part of the shadow-casting context, except results of earlier runs (*_sunlit.tif).
+    // (No file-system call below may throw while the CUDA thread runs: the error_code forms are used.)
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) die("Not a folder: " + dir.string());
+    auto lower = [](std::string s) { std::transform(s.begin(), s.end(), s.begin(), ::tolower); return s; };
+    auto ends_with = [](const std::string& s, const std::string& e) { return s.size() >= e.size() && s.compare(s.size() - e.size(), e.size(), e) == 0; };
     std::vector<fs::path> paths;
-    for (const auto& e : fs::directory_iterator(dir)) {
-        std::string ext = e.path().extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-        if (ext == ".tif" || ext == ".tiff") paths.push_back(e.path());
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = lower(it->path().filename().string());
+        if ((ends_with(name, ".tif") || ends_with(name, ".tiff")) && !ends_with(name, "_sunlit.tif") &&
+            it->is_regular_file(ec))
+            paths.push_back(it->path());
     }
+    if (ec) die("Cannot list " + dir.string());
     std::sort(paths.begin(), paths.end());
     if (paths.empty()) die("No GeoTIFFs in " + dir.string());
 
-    // the target tiles (indices into paths), and where their results go
+    // the target tiles (indices into paths): one name, several comma-separated, or "*" for every tile; with several,
+    // `output` is a folder
+    const bool several = pos[1] == "*" || pos[1].find(',') != std::string::npos;
     std::vector<size_t> targets;
     for (size_t a = 0, b; a <= pos[1].size(); a = b + 1) {
         b = std::min(pos[1].find(',', a), pos[1].size());
-        const fs::path name = fs::path(pos[1].substr(a, b - a)).filename();
         if (pos[1] == "*") {
             for (size_t k = 0; k < paths.size(); ++k) targets.push_back(k);
             break;
         }
+        std::string item = pos[1].substr(a, b - a);
+        item.erase(0, item.find_first_not_of(' '));
+        item.erase(item.find_last_not_of(' ') + 1);
+        if (item.empty()) continue;
+        const fs::path name = fs::path(item).filename();
         const auto it = std::find_if(paths.begin(), paths.end(), [&](const fs::path& p) { return p.filename() == name; });
         if (it == paths.end()) die("Target tile " + name.string() + " is not in " + dir.string());
-        targets.push_back((size_t)(it - paths.begin()));
+        const size_t k = (size_t)(it - paths.begin());
+        if (std::find(targets.begin(), targets.end(), k) == targets.end()) targets.push_back(k); // once each
     }
-    const bool several = targets.size() > 1;
+    if (targets.empty()) die("No target tiles given");
     auto output = [&](size_t k) { // the output file of target k
         const fs::path name = paths[targets[k]].stem().string() + "_sunlit.tif";
         return several ? (pos.size() > 4 ? fs::path(pos[4]) / name : name) : (pos.size() > 4 ? fs::path(pos[4]) : name);
     };
-    if (several && pos.size() > 4) fs::create_directories(pos[4]);
+    for (size_t k = 0; k < targets.size(); ++k)
+        for (size_t j = 0; j < k; ++j)
+            if (lower(output(j).string()) == lower(output(k).string()))
+                die("Targets " + paths[targets[j]].filename().string() + " and " + paths[targets[k]].filename().string() +
+                    " would write the same file");
+    if (several && pos.size() > 4) {
+        fs::create_directories(pos[4], ec);
+        if (!fs::is_directory(pos[4], ec)) die("Cannot create the folder " + pos[4]);
+    }
 
     std::vector<Raster> tiles;
     for (const auto& p : paths) tiles.push_back(read_header(p));
@@ -351,6 +377,7 @@ int main(int argc, char** argv)
         minY = std::min(minY, t.tie[4] - t.h * cell);
     }
     const int gw = (int)std::lround((maxX - minX) / cell), gh = (int)std::lround((maxY - minY) / cell);
+    if ((size_t)gw * gh >> 32) die("The mosaic has more than 2^32 cells"); // the kernel uses 32-bit indices
     std::vector<float> dsm((size_t)gw * gh, 0.0f);
 
     std::vector<int> ox(tiles.size()), oy(tiles.size());
@@ -383,7 +410,8 @@ int main(int argc, char** argv)
     for (unsigned k = 0; k < std::min<size_t>(threads, chunks.size()); ++k) pool.emplace_back(work);
     for (std::thread& th : pool) th.join();
     const Raster& t0 = tiles[targets[0]];
-    if (several) printf("%zu tiles, mosaic %d x %d px, pixel %g m; %zu targets\n", tiles.size(), gw, gh, cell, targets.size());
+    if (several) printf("%zu tiles, mosaic %d x %d px, pixel %g m; %zu target%s\n", tiles.size(), gw, gh, cell, targets.size(),
+                        targets.size() == 1 ? "" : "s");
     else printf("%zu tiles, mosaic %d x %d px, pixel %g m; target %s (%u x %u) at (%d, %d)\n", tiles.size(), gw, gh, cell,
                 paths[targets[0]].filename().string().c_str(), t0.w, t0.h, ox[targets[0]], oy[targets[0]]);
 

@@ -34,6 +34,13 @@ class Result:
     crs: Optional["rasterio.crs.CRS"]
     path: Optional[Path]
     log: str
+    name: str = ""   # the target tile's file name
+
+
+def tiles(tiles_dir):
+    """The tiles the executable reads, sorted: the GeoTIFFs of the folder, without results of runs (*_sunlit.tif)."""
+    return sorted(p.name for p in Path(tiles_dir).iterdir() if p.is_file() and p.suffix.lower() in (".tif", ".tiff")
+                  and not p.name.lower().endswith("_sunlit.tif"))
 
 
 def find_exe(exe=None):
@@ -47,39 +54,55 @@ def find_exe(exe=None):
 def sunlit(tiles_dir, target, lon, lat, start_day=1, end_day=365, start_hour=0, end_hour=23, timezone=0.0,
            hourly=False, output=None, exe=None):
     """Runs FastShadowGPU on `target` (a file name in `tiles_dir`, whose other GeoTIFFs cast shadows too) and returns
-    a Result. With a list of file names, or "*" for every GeoTIFF in `tiles_dir`, all of them are computed in one run
-    on the same mosaic (read once, so much faster than one call per tile) and a list of Results is returned.
+    a Result. With a list of file names, a comma-separated string, or "*" for every tile of `tiles_dir`, all of them
+    are computed in one run on the same mosaic (read once, so much faster than one call per tile) and a list of
+    Results is returned, in the order given ("*": sorted by name).
 
     Days of the year 1-365 and hours 0-23 are inclusive and in local time (`timezone`: UTC offset in hours).
-    `output`: the GeoTIFF to keep (path), or with several targets the folder for their `<target>_sunlit.tif` files;
-    without it the results are read from temporary files and not kept."""
-    several = not isinstance(target, (str, os.PathLike)) or str(target) == "*"
-    if str(target) == "*":
-        names = sorted(p.name for p in Path(tiles_dir).iterdir() if p.suffix.lower() in (".tif", ".tiff"))
+    `output`: the GeoTIFF to keep (path), or for a list the folder for its `<target>_sunlit.tif` files; without it the
+    results are read from temporary files and not kept."""
+    single = isinstance(target, (str, os.PathLike)) and str(target) != "*" and "," not in str(target)
+    star = isinstance(target, (str, os.PathLike)) and str(target) == "*"
+    if star:
+        names = tiles(tiles_dir)
+    elif isinstance(target, (str, os.PathLike)):
+        names = [Path(n.strip()).name for n in str(target).split(",") if n.strip()]
     else:
-        names = [Path(t).name for t in (target if several else [target])]
+        names = [Path(t).name for t in target]
+    names = list(dict.fromkeys(names))   # each target once, as the executable does
+    if not names:
+        raise ValueError("no target tiles")
+    folder = star or len(names) > 1        # the executable then writes <target>_sunlit.tif files into a folder
     opts = ["--start-day", str(start_day), "--end-day", str(end_day), "--start-hour", str(start_hour),
             "--end-hour", str(end_hour), "--timezone", str(timezone)] + (["--hourly"] if hourly else [])
     hours = [(d, h) for d in range(start_day, end_day + 1) for h in range(start_hour, end_hour + 1)]
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        out = Path(output) if output else (Path(tmp) if several else Path(tmp) / "sunlit.tif")
-        args = [str(find_exe(exe)), str(tiles_dir), ",".join(names), str(lon), str(lat), str(out)]
+        if folder or (output and not single):  # `output` of a list (also of one name) is a folder
+            out_dir = Path(output) if output else Path(tmp)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            paths = [out_dir / (Path(n).stem + "_sunlit.tif") for n in names]
+            out = out_dir if folder else paths[0]
+        else:
+            out = Path(output) if output else Path(tmp) / "sunlit.tif"
+            paths = [out]
+        args = [str(find_exe(exe)), str(tiles_dir), "*" if star else ",".join(names), str(lon), str(lat), str(out)]
         p = subprocess.run(args + opts, capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError(f"FastShadowGPU failed ({p.returncode}):\n{p.stdout}{p.stderr}")
-        for n in names:
-            path = out / (Path(n).stem + "_sunlit.tif") if several else out
+        for n, path in zip(names, paths):
             with rasterio.open(path) as src:
                 data = src.read()
                 transform, crs = src.transform, src.crs
             results.append(Result(sunlit=data[0], hourly=data[1:] if hourly else None, hours=hours if hourly else [],
-                                  transform=transform, crs=crs, path=path if output else None, log=p.stdout))
-    return results if several else results[0]
+                                  transform=transform, crs=crs, path=path if output else None, log=p.stdout, name=n))
+    return results[0] if single else results
 
 
-if __name__ == "__main__":   # python fastshadowgpu.py <tiles_dir> <target> <lon> <lat>: a quick check
+if __name__ == "__main__":   # python fastshadowgpu.py <tiles_dir> <target or list or "*"> <lon> <lat>: a quick check
     import sys
-    r = sunlit(*sys.argv[1:3], float(sys.argv[3]), float(sys.argv[4]))
-    print(r.log)
-    print(f"sunlit fraction: shape {r.sunlit.shape}, mean {r.sunlit.mean():.4f}")
+    r = sunlit(sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]))
+    rs = r if isinstance(r, list) else [r]
+    print(rs[0].log)
+    for x in rs:
+        print(f"{x.name}: sunlit fraction, shape {x.sunlit.shape}, mean {x.sunlit.mean():.4f}")

@@ -26,7 +26,7 @@ constexpr float kHitEps = 0.01f;       // m, a ray is blocked if the surface is 
 // Sparse voxel octree (SVO) of the DSM for the ray casting. A DSM column is solid from the ground up to its surface,
 // so an octree node is empty above the highest surface in its footprint: each node is stored as that height, and the
 // nodes of a level form a grid (level L: nodes of 2^L x 2^L cells; level `top`: one node).
-constexpr int kSvoMaxLevels = 16;
+constexpr int kSvoMaxLevels = 31; // mosaic sides up to 2^30 cells (checked in scene_upload)
 constexpr int kSvoRun = 16; // free cells in a row before a ray tries an octree node again (fastest of 1-64)
 
 struct Svo {
@@ -210,7 +210,10 @@ Scene* scene_upload(const std::vector<float>& dsm, int gw, int gh)
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     printf("GPU: %s\n", prop.name);
     const size_t nGrid = (size_t)gw * gh;
-    if (nGrid >> 32) { fprintf(stderr, "The mosaic has more than 2^32 cells\n"); exit(1); } // the kernel's indices
+    if (nGrid >> 32 || gw > (1 << 30) || gh > (1 << 30)) { // the kernel's 32-bit indices, the octree's levels
+        fprintf(stderr, "The mosaic is too large: more than 2^32 cells or a side above 2^30\n");
+        exit(1);
+    }
     Scene* s = new Scene;
     s->gw = gw; s->gh = gh;
     CUDA_CHECK(cudaMalloc(&s->dsm_d, nGrid * sizeof(float)));

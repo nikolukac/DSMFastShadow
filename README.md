@@ -22,9 +22,11 @@ by default, or over chosen days and hours, optionally with one band per hour.
 
 Each azimuth is one CUDA kernel launch with one thread per target pixel, which casts one
 horizontal ray through a sparse voxel octree (SVO) of the height grid. Each octree node stores
-the highest surface in its footprint, so the ray jumps over every node that stays below its
-current horizon and tests cells one by one only near surfaces; it ends as soon as the horizon
-is above the azimuth's highest sun or nothing ahead can rise above it. In the example, 4,337
+the highest surface in its footprint. The ray follows the slope of the lowest sun of the
+azimuth not yet blocked and moves up a sector at every surface that blocks it (only the
+sectors' slopes matter, not the exact horizon), so it jumps over every node that stays below
+that line and tests cells one by one only near surfaces; it ends as soon as the azimuth's
+highest sun is blocked or nothing ahead can rise above the line. In the example, 4,337
 daytime hours collapse into 264 sectors in 47 azimuths.
 
 ## Build
@@ -79,9 +81,10 @@ hourly bands are stored only on request: for a whole year they would be 8,760 ba
 
 With `--checkerboard`, only half of the pixels (a checkerboard) cast their rays; each other pixel
 takes the shaded sectors of its four neighbours when all four agree and casts its own ray
-otherwise. On the NYC DSM tiled 8 × 8 (6392 × 3656 pixels) this saves about 9 % of the run, and
-97 % of the pixels keep exactly the same value (99 % within 0.01). Single-pixel features, such as
-a tower top or a gap between neighbours that agree, can differ by much more.
+otherwise. On the NYC DSM tiled 8 × 8 (6392 × 3656 pixels) this saves only about 5 % of the GPU
+time since the rays became faster, and 97 % of the pixels keep exactly the same value (99 %
+within 0.01). Single-pixel features, such as a tower top or a gap between neighbours that
+agree, can differ by much more.
 
 ## Example
 
@@ -100,9 +103,12 @@ build/Release/FastShadowGPU example/tiles nDMP_549_157.tif 15.6459 46.5547
 9 tiles, mosaic 6000 x 6000 px, pixel 0.5 m; target nDMP_549_157.tif (2000 x 2000) at (2000, 2000)
 GPU: NVIDIA GeForce RTX 4090
 Traced 47 azimuths for 264 sky sectors (4337 daytime hours)
-Shadowing: 0.26 s
+Shadowing: 0.04 s
 Wrote nDMP_549_157_sunlit.tif
 ```
+
+"Shadowing" is the GPU part; the whole run, with reading the nine tiles, starting CUDA and
+writing the result, takes about 0.2 s on an RTX 4090.
 
 The summer solstice from 4:00 to 21:00 CET, with one band per hour:
 
@@ -116,7 +122,7 @@ build/Release/FastShadowGPU example/tiles nDMP_549_157.tif 15.6459 46.5547 solst
 Window: days 172-172, hours 04-21 (UTC+1), 18 hours, one band per hour
 GPU: NVIDIA GeForce RTX 4090
 Traced 15 azimuths for 15 sky sectors (15 daytime hours)
-Shadowing: 0.22 s
+Shadowing: 0.09 s
 Wrote solstice.tif
 ```
 

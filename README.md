@@ -252,6 +252,14 @@ from the grid, so include the neighbours of the window.
 
 If you use FastShadowGPU, please cite:
 
+**APA**
+
+- Lukač, N., & Žalik, B. (2026). GPU-based solar irradiance estimation over digital surface models using structurally lossless viewshed compression. *Remote Sensing*, *18*(17), Article 3044. https://doi.org/10.3390/rs18173044
+- Lukač, N., Mongus, D., Štumberger, G., & Bizjak, M. (2025). GPU-accelerated sparse voxel octree for irradiance simulation using remote sensing data. In *2025 14th International Conference on Renewable Energy Research and Applications (ICRERA)* (pp. 665–669). IEEE. https://doi.org/10.1109/ICRERA66237.2025.11284254
+- Lukač, N., Žlaus, D., Seme, S., Žalik, B., & Štumberger, G. (2013). Rating of roofs' surfaces regarding their solar potential and suitability for PV systems, based on LiDAR data. *Applied Energy*, *102*, 803–812. https://doi.org/10.1016/j.apenergy.2012.08.042
+
+**BibTeX**
+
 ```bibtex
 @article{lukac2026viewshed,
   author  = {Luka{\v{c}}, Niko and {\v{Z}}alik, Borut},
